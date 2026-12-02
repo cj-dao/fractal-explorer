@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Mandelbrot — Arbitrary Precision Fractal Explorer</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="fractal-canvas"></canvas>
+    <div id="box-zoom-rect" class="hidden"></div>
+
+    <!-- Top-Left Floating Telemetry Pill -->
+    <header class="hud-top-left ui-overlay">
+      <div class="hud-brand">
+        <span class="brand-dot"></span>
+        <span class="brand-title">Mandelbrot</span>
+        <span id="hud-engine-badge" class="badge badge-direct">GPU Direct</span>
+      </div>
+      <div class="hud-metrics">
+        <div class="metric">
+          <span class="metric-label">ZOOM</span>
+          <span id="hud-zoom" class="metric-val mono">1.00×</span>
+        </div>
+        <div class="metric-sep"></div>
+        <div class="metric">
+          <span class="metric-label">PASS</span>
+          <span id="hud-pass" class="metric-val mono">8×8</span>
+        </div>
+        <div class="metric-sep"></div>
+        <div class="metric">
+          <span class="metric-label">ITERS</span>
+          <span id="hud-iters" class="metric-val mono">600</span>
+        </div>
+      </div>
+      <div class="hud-progress-track">
+        <div id="hud-progress-fill" class="hud-progress-fill"></div>
+      </div>
+    </header>
+
+    <!-- Top-Right Drawer Toggle -->
+    <div class="hud-top-right ui-overlay">
+      <button id="btn-toggle-drawer" class="icon-pill" title="Toggle Inspector Panel (I)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="4" y1="6" x2="20" y2="6"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="18" x2="20" y2="18"></line>
+          <circle cx="9" cy="6" r="2" fill="currentColor"></circle>
+          <circle cx="15" cy="12" r="2" fill="currentColor"></circle>
+          <circle cx="11" cy="18" r="2" fill="currentColor"></circle>
+        </svg>
+        <span>Inspector</span>
+      </button>
+    </div>
+
+    <!-- Bottom-Left Floating Navigation Dock -->
+    <nav class="hud-bottom-left ui-overlay" aria-label="Navigation Controls">
+      <button id="btn-home" class="dock-btn" title="Reset Home (R)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 10.5L12 3l9 7.5"></path>
+          <path d="M5 9.5V20h14V9.5"></path>
+        </svg>
+      </button>
+      <button id="btn-back" class="dock-btn" title="Back ([)" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6"></polyline>
+        </svg>
+      </button>
+      <button id="btn-forward" class="dock-btn" title="Forward (])" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"></polyline>
+        </svg>
+      </button>
+      <div class="dock-sep"></div>
+      <button id="btn-zoom-in" class="dock-btn" title="Zoom In (+)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          <line x1="11" y1="8" x2="11" y2="14"></line>
+          <line x1="8" y1="11" x2="14" y2="11"></line>
+        </svg>
+      </button>
+      <button id="btn-zoom-out" class="dock-btn" title="Zoom Out (-)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          <line x1="8" y1="11" x2="14" y2="11"></line>
+        </svg>
+      </button>
+      <button id="btn-box-zoom" class="dock-btn" title="Box Zoom (or hold Shift + Drag)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 2">
+          <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+        </svg>
+      </button>
+      <div class="dock-sep"></div>
+      <button id="btn-export-png" class="dock-btn" title="Export PNG Snapshot (S)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+      </button>
+      <button id="btn-share-url" class="dock-btn" title="Copy Shareable Link">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+        </svg>
+      </button>
+      <button id="btn-hide-ui" class="dock-btn" title="Hide UI / Zen Mode (H)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+      </button>
+    </nav>
+
+    <!-- Subtle Zen-mode restore hint -->
+    <button id="btn-restore-ui" class="restore-ui-pill hidden" title="Show UI (H)">Show UI (H)</button>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Collapsible Right-Side Inspector Drawer -->
+    <aside id="inspector-drawer" class="drawer ui-overlay">
+      <div class="drawer-tabs">
+        <button class="tab-btn active" data-tab="shader">Shader</button>
+        <button class="tab-btn" data-tab="render">Render</button>
+        <button class="tab-btn" data-tab="explore">Explore</button>
+      </div>
+
+      <div class="drawer-body">
+        <!-- TAB 1: SHADER & GRADIENT -->
+        <section class="tab-panel active" data-panel="shader">
+          <div class="section-block">
+            <div class="section-header">
+              <span>Gradient Editor</span>
+              <span class="section-hint">Click bar to add · Drag handles</span>
+            </div>
+            <div id="gradient-editor-mount"></div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-header">
+              <span>Gradient Presets</span>
+            </div>
+            <div id="presets-grid" class="presets-grid"></div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-header">
+              <span>Color Mapping</span>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <span>Gradient Scale</span>
+                <span id="val-grad-scale" class="mono">1.00×</span>
+              </div>
+              <input type="range" id="ctrl-grad-scale" min="-1.3" max="1.7" step="0.01" value="0" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <span>Gradient Offset</span>
+                <div class="inline-actions">
+                  <span id="val-grad-offset" class="mono">0.00</span>
+                  <button type="button" id="btn-cycle-grad" class="btn-tiny" title="Animate palette (Space)">Cycle</button>
+                </div>
+              </div>
+              <input type="range" id="ctrl-grad-offset" min="0" max="1" step="0.002" value="0" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label"><span>Mapping Curve</span></div>
+              <div class="segmented" id="ctrl-color-curve">
+                <button type="button" data-val="0" class="active">Log</button>
+                <button type="button" data-val="1">Sqrt</button>
+                <button type="button" data-val="2">Linear</button>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label"><span>Wrap Mode</span></div>
+              <div class="segmented" id="ctrl-wrap-mode">
+                <button type="button" data-val="0" class="active">Cyclic</button>
+                <button type="button" data-val="1">Mirror</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-header">
+              <span>3D Relief &amp; Interior</span>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <span>3D Relief Shading</span>
+                <span id="val-relief" class="mono">25%</span>
+              </div>
+              <input type="range" id="ctrl-relief" min="0" max="1" step="0.01" value="0.25" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <span>Light Angle</span>
+                <span id="val-light-angle" class="mono">43°</span>
+              </div>
+              <input type="range" id="ctrl-light-angle" min="0" max="360" step="1" value="43" />
+            </div>
+
+            <div class="control-row row-inline">
+              <span class="control-label-inline">Interior Color</span>
+              <input type="color" id="ctrl-interior-color" value="#050509" />
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: RENDER & ENGINE -->
+        <section class="tab-panel" data-panel="render">
+          <div class="section-block">
+            <div class="section-header">
+              <span>Quality &amp; Resolution</span>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <span>Max Iterations</span>
+                <input type="number" id="ctrl-max-iter-num" class="num-input mono" min="50" max="500000" step="100" value="600" />
+              </div>
+              <input type="range" id="ctrl-max-iter" min="2" max="5.4" step="0.01" value="2.778" />
+            </div>
+
+            <div class="control-row row-toggle">
+              <label for="ctrl-auto-iter">Auto-scale iterations with zoom</label>
+              <input type="checkbox" id="ctrl-auto-iter" class="toggle" checked />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label"><span>Resolution Scale</span></div>
+              <div class="segmented" id="ctrl-res-scale">
+                <button type="button" data-val="0.5">0.5×</button>
+                <button type="button" data-val="0.75">0.75×</button>
+                <button type="button" data-val="1" class="active">1×</button>
+                <button type="button" data-val="1.5">1.5×</button>
+                <button type="button" data-val="2">2×</button>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label"><span>Anti-Aliasing (SSAA)</span></div>
+              <div class="segmented" id="ctrl-aa">
+                <button type="button" data-val="1" class="active">Off</button>
+                <button type="button" data-val="4">2×2</button>
+                <button type="button" data-val="16">4×4</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-header">
+              <span>Arbitrary Precision Pipeline</span>
+            </div>
+
+            <div class="control-row row-toggle">
+              <label for="ctrl-use-bla">BLA Iteration Skipping</label>
+              <input type="checkbox" id="ctrl-use-bla" class="toggle" checked />
+            </div>
+
+            <div class="control-row row-toggle">
+              <label for="ctrl-use-newton">Newton-Raphson Period Finder</label>
+              <input type="checkbox" id="ctrl-use-newton" class="toggle" checked />
+            </div>
+
+            <div class="control-row row-toggle">
+              <label for="ctrl-force-perturb">Force Perturbation Mode</label>
+              <input type="checkbox" id="ctrl-force-perturb" class="toggle" />
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-header">
+              <span>Live Pipeline Telemetry</span>
+            </div>
+            <div class="telemetry-grid mono">
+              <div class="tele-item">
+                <span class="tele-k">Engine</span>
+                <span id="tele-engine" class="tele-v">Direct GPU</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">Precision</span>
+                <span id="tele-prec" class="tele-v">96-bit</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">Ref Orbit</span>
+                <span id="tele-orbit" class="tele-v">—</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">NR Period</span>
+                <span id="tele-period" class="tele-v">—</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">BLA Tree</span>
+                <span id="tele-bla" class="tele-v">—</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">CPU Prep</span>
+                <span id="tele-cpu-ms" class="tele-v">0 ms</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">GPU Time</span>
+                <span id="tele-gpu-ms" class="tele-v">—</span>
+              </div>
+              <div class="tele-item">
+                <span class="tele-k">Cache Reuse</span>
+                <span id="tele-cache" class="tele-v">0%</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: EXPLORE & COORDS -->
+        <section class="tab-panel" data-panel="explore">
+          <div class="section-block">
+            <div class="section-header">
+              <span>Curated Deep Locations</span>
+            </div>
+            <div id="bookmarks-list" class="bookmarks-list"></div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-header">
+              <span>Arbitrary-Precision Coordinates</span>
+            </div>
+            <div class="coord-form">
+              <label class="coord-label">Real (Re)</label>
+              <textarea id="input-coord-re" class="coord-input mono" rows="2" spellcheck="false"></textarea>
+              <label class="coord-label">Imaginary (Im)</label>
+              <textarea id="input-coord-im" class="coord-input mono" rows="2" spellcheck="false"></textarea>
+              <label class="coord-label">Zoom Depth (log₁₀)</label>
+              <input id="input-coord-zoom" type="number" step="0.5" class="coord-input mono" />
+              <div class="coord-actions">
+                <button type="button" id="btn-go-coords" class="btn-primary">Jump to Coords</button>
+                <button type="button" id="btn-copy-coords" class="btn-chip">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block shortcuts-card">
+            <div class="section-header"><span>Navigation &amp; Keys</span></div>
+            <div class="shortcut-list">
+              <div><span>Drag</span><b>Pan (cached)</b></div>
+              <div><span>Scroll / Pinch</span><b>Zoom at cursor</b></div>
+              <div><span>Double-Click</span><b>Zoom in 4×</b></div>
+              <div><span>Shift + Drag</span><b>Box zoom</b></div>
+              <div><span>H / I / Space</span><b>Zen / Panel / Cycle</b></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

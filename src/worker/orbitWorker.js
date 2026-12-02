@@ -1,0 +1,593 @@
+// CPU Worker: Arbitrary-precision reference orbit (BigInt fixed-point with 2-mul squaring),
+// Newton-Raphson period finding, and Bilinear Approximation (BLA) binary tree construction.
+
+import {
+  feFromNumber,
+  feNormalize,
+  feMul,
+  feDiv,
+  feAdd,
+  feSub,
+  feMin,
+  feLt,
+  feScale,
+  fecZero,
+  fecNormalize,
+  fecFromNumbers,
+  fecAdd,
+  fecMul,
+  fecDiv,
+  fecAbs,
+  fecMulReal,
+} from '../math/floatexp.js';
+
+import {
+  bfFromFloatExp,
+  bfToNumberFast,
+  bfToFloatExp,
+  bfComplexToFEC,
+} from '../math/bigfixed.js';
+
+const ESCAPE_R2 = 65536.0; // R = 256 for silky smooth escape coloring
+const BLA_EPS = Math.pow(2, -23); // Strictly below float32 mantissa noise
+
+let activeJobId = 0;
+
+// Fast cooperative yield channel so cancel/supersede messages interrupt long orbits cleanly
+const yieldChannel = new MessageChannel();
+let yieldResolve = null;
+yieldChannel.port1.onmessage = () => {
+  if (yieldResolve) {
+    const r = yieldResolve;
+    yieldResolve = null;
+    r();
+  }
+};
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => {
+    yieldResolve = resolve;
+    yieldChannel.port2.postMessage(null);
+  });
+}
+
+/**
+ * Detect a candidate period inside the viewport box around (cRe, cIm) using
+ * ball-arithmetic (atom domain) tracking, then refine to an exact periodic nucleus
+ * via arbitrary-precision Newton-Raphson: c_{k+1} = c_k - z_p(c_k) / dz_p(c_k).
+ */
+async function findNucleusNewtonRaphson(cRe, cIm, P, boxRadiusFE, maxSearchIter, jobId) {
+  const shiftP = BigInt(P);
+  const shiftPm1 = BigInt(P - 1);
+
+  // Step 1: Atom-domain / box-ball scan along the center orbit to find lowest candidate period
+  let x = 0n;
+  let y = 0n;
+  let rBall = { m: 0, e: -1000000000 }; // Starts at 0 (z_0 = 0 is exact)
+  let candidatePeriod = 0;
+
+  const limit = Math.min(maxSearchIter, 6000);
+  let lastYield = performance.now();
+
+  for (let n = 1; n <= limit; n++) {
+    // Update z_n = z_{n-1}^2 + c using 2-mul BigInt squaring
+    const x2 = ((x + y) * (x - y)) >> shiftP;
+    const y2 = (x * y) >> shiftPm1;
+
+    // Update ball radius: r_{n} = 2*|z_{n-1}|*r_{n-1} + r_{n-1}^2 + r_box
+    const zxPrev = bfToNumberFast(x, P);
+    const zyPrev = bfToNumberFast(y, P);
+    const absZPrev = Math.hypot(zxPrev, zyPrev);
+
+    if (rBall.m === 0) {
+      rBall = boxRadiusFE;
+    } else {
+      const lin = feMul(feFromNumber(2 * absZPrev), rBall);
+      const quad = feMul(rBall, rBall);
+      rBall = feAdd(feAdd(lin, quad), boxRadiusFE);
+    }
+
+    x = x2 + cRe;
+    y = y2 + cIm;
+
+    const zx = bfToNumberFast(x, P);
+    const zy = bfToNumberFast(y, P);
+    const r2 = zx * zx + zy * zy;
+    if (r2 > 16.0) {
+      break;
+    }
+
+    // Check if 0 is inside the ball of radius rBall around z_n: |z_n| < rBall
+    // Use FloatExp for exact small |z_n| comparison!
+    const zFEC = bfComplexToFEC(x, y, P);
+    const absZFE = fecAbs(zFEC);
+
+    if (n >= 2 && feLt(absZFE, rBall)) {
+      candidatePeriod = n;
+      break;
+    }
+
+    if ((n & 511) === 0 && performance.now() - lastYield > 16) {
+      await yieldToEventLoop();
+      if (jobId !== activeJobId) return null;
+      lastYield = performance.now();
+    }
+  }
+
+  if (candidatePeriod <= 0) {
+    return null;
+  }
+
+  // Step 2: Newton-Raphson refinement in arbitrary precision for z_p(c) = 0
+  // We compute z_k in BigFixed and dz_k/dc in FloatExp (converges quadratically: ~50 bits/step!).
+  let ncRe = cRe;
+  let ncIm = cIm;
+  const maxNewtonSteps = Math.min(24, Math.ceil(P / 32) + 6);
+  const maxDistFE = feScale(boxRadiusFE, 1.6);
+
+  let converged = false;
+  for (let step = 0; step < maxNewtonSteps; step++) {
+    let zx = 0n;
+    let zy = 0n;
+    let dz = fecZero(); // dz_0 = 0
+
+    for (let k = 0; k < candidatePeriod; k++) {
+      // dz_{k+1} = 2 * z_k * dz_k + 1 (in FloatExp)
+      if (k === 0) {
+        dz = fecFromNumbers(1, 0);
+      } else {
+        const zf = fecFromNumbers(bfToNumberFast(zx, P), bfToNumberFast(zy, P));
+        const twoZDz = fecMulReal(fecMul(zf, dz), 2.0);
+        dz = fecAdd(twoZDz, fecFromNumbers(1, 0));
+      }
+
+      // z_{k+1} = z_k^2 + c (2-mul BigInt squaring)
+      const nx = ((zx + zy) * (zx - zy)) >> shiftP;
+      const ny = (zx * zy) >> shiftPm1;
+      zx = nx + ncRe;
+      zy = ny + ncIm;
+
+      // Bail out if Newton diverged
+      const zxf = bfToNumberFast(zx, P);
+      const zyf = bfToNumberFast(zy, P);
+      if (zxf * zxf + zyf * zyf > 16.0) {
+        return null;
+      }
+    }
+
+    if (dz.e <= -500000000) return null;
+
+    // deltaC = z_p / dz_p (in FloatExp)
+    const zpFEC = bfComplexToFEC(zx, zy, P);
+    const deltaC = fecDiv(zpFEC, dz);
+
+    // Convert deltaC components to BigFixed and subtract
+    const dReFE = feNormalize(deltaC.x, deltaC.e);
+    const dImFE = feNormalize(deltaC.y, deltaC.e);
+    const dRe = bfFromFloatExp(dReFE, P);
+    const dIm = bfFromFloatExp(dImFE, P);
+
+    ncRe -= dRe;
+    ncIm -= dIm;
+
+    // Check convergence: |deltaC| < 2^(-(P - 24))
+    const absDelta = fecAbs(deltaC);
+    if (absDelta.m === 0 || absDelta.e < -(P - 24)) {
+      converged = true;
+      break;
+    }
+
+    if (performance.now() - lastYield > 16) {
+      await yieldToEventLoop();
+      if (jobId !== activeJobId) return null;
+      lastYield = performance.now();
+    }
+  }
+
+  if (!converged) return null;
+
+  // Verify the nucleus is close enough to viewport center so dcMax stays small
+  const offRe = ncRe - cRe;
+  const offIm = ncIm - cIm;
+  const distFE = fecAbs(bfComplexToFEC(offRe, offIm, P));
+  if (!feLt(distFE, maxDistFE)) {
+    return null;
+  }
+
+  return {
+    re: ncRe,
+    im: ncIm,
+    period: candidatePeriod,
+  };
+}
+
+/**
+ * Compute arbitrary-precision reference orbit Z_0, Z_1, ..., Z_M using 2-mul BigInt squaring.
+ * Stores Float32 pairs [Zx, Zy] for WebGL2 texture upload.
+ */
+async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, jobId) {
+  const shiftP = BigInt(P);
+  const shiftPm1 = BigInt(P - 1);
+
+  // If we found an exact periodic nucleus of period p, Z_p ~ 0, so rebasing at m = p
+  // is exact and we only need p iterations!
+  const targetLen = knownPeriod > 0 ? Math.min(maxIter, knownPeriod) : maxIter;
+
+  // +1 so Z[refLen] is always valid for rebasing check at m == refLen
+  const orbit = new Float32Array((targetLen + 1) * 2);
+  let x = 0n;
+  let y = 0n;
+  orbit[0] = 0;
+  orbit[1] = 0;
+
+  let refLen = 0;
+  let escaped = false;
+  let lastYield = performance.now();
+
+  for (let n = 1; n <= targetLen; n++) {
+    // 2-multiply complex squaring in BigInt fixed-point:
+    // Re(z^2) = (x + y)(x - y), Im(z^2) = 2xy
+    const nx = ((x + y) * (x - y)) >> shiftP;
+    const ny = (x * y) >> shiftPm1;
+    x = nx + refRe;
+    y = ny + refIm;
+
+    const zx = bfToNumberFast(x, P);
+    const zy = bfToNumberFast(y, P);
+    orbit[n * 2] = zx;
+    orbit[n * 2 + 1] = zy;
+    refLen = n;
+
+    if (zx * zx + zy * zy > ESCAPE_R2) {
+      escaped = true;
+      break;
+    }
+
+    if ((n & 1023) === 0 && performance.now() - lastYield > 16) {
+      self.postMessage({
+        type: 'progress',
+        jobId,
+        stage: 'orbit',
+        done: n,
+        total: targetLen,
+      });
+      await yieldToEventLoop();
+      if (jobId !== activeJobId) return null;
+      lastYield = performance.now();
+    }
+  }
+
+  // Trim if escaped early
+  const finalOrbit = refLen < targetLen ? orbit.slice(0, (refLen + 1) * 2) : orbit;
+  return {
+    orbit: finalOrbit,
+    refLen,
+    escaped,
+  };
+}
+
+/**
+ * Build Bilinear Approximation (BLA) binary tree for fast iteration skipping.
+ * Levels k = 1..Kmax correspond to skip lengths L = 2^k at indices m = idx * 2^k.
+ * Returns packed Float32Array (8 floats = 2 RGBA32F texels per BLA node):
+ *   [Ax, Ay, Bx, By, Ae, Be, rMant, rExp]
+ */
+async function buildBLATree(orbit, refLen, dcMaxFE, jobId) {
+  if (refLen < 4) {
+    return {
+      blaData: new Float32Array(8),
+      levelOffsets: new Int32Array(24),
+      levelCounts: new Int32Array(24),
+      maxLevel: 0,
+      nodeCount: 0,
+      validNodes: 0,
+    };
+  }
+
+  // Level 0 (temporary, skip = 1): A_m = 2*Z_m, B_m = 1, r_m = eps * |2*Z_m|
+  // Use Structure-of-Arrays for compact memory and blazing speed.
+  let prevLen = refLen;
+  let prevAx = new Float64Array(prevLen);
+  let prevAy = new Float64Array(prevLen);
+  let prevAe = new Int32Array(prevLen);
+  let prevBx = new Float64Array(prevLen);
+  let prevBy = new Float64Array(prevLen);
+  let prevBe = new Int32Array(prevLen);
+  let prevRm = new Float64Array(prevLen);
+  let prevRe = new Int32Array(prevLen);
+
+  // m = 0 is ALWAYS invalid (Z_0 = 0 => never skip past critical point 0)
+  prevRm[0] = 0;
+  prevRe[0] = -1000000;
+
+  for (let m = 1; m < prevLen; m++) {
+    const zx = orbit[m * 2];
+    const zy = orbit[m * 2 + 1];
+    const r2 = zx * zx + zy * zy;
+    if (r2 > 4.0 || r2 === 0) {
+      prevRm[m] = 0;
+      prevRe[m] = -1000000;
+      continue;
+    }
+    const a = fecNormalize(2.0 * zx, 2.0 * zy, 0);
+    prevAx[m] = a.x;
+    prevAy[m] = a.y;
+    prevAe[m] = a.e;
+    prevBx[m] = 1.0;
+    prevBy[m] = 0.0;
+    prevBe[m] = 0;
+
+    // r_m = BLA_EPS * |2 * Z_m|
+    const absA = feNormalize(Math.hypot(a.x, a.y), a.e);
+    const rad = feMul(feFromNumber(BLA_EPS), absA);
+    prevRm[m] = rad.m;
+    prevRe[m] = rad.e;
+  }
+
+  const levelOffsets = new Int32Array(24);
+  const levelCounts = new Int32Array(24);
+  const levelArrays = [];
+  let totalNodes = 0;
+  let validNodes = 0;
+  let maxLevel = 0;
+  let lastYield = performance.now();
+
+  for (let k = 1; k < 23; k++) {
+    const curLen = prevLen >> 1;
+    if (curLen <= 0) break;
+
+    const curAx = new Float64Array(curLen);
+    const curAy = new Float64Array(curLen);
+    const curAe = new Int32Array(curLen);
+    const curBx = new Float64Array(curLen);
+    const curBy = new Float64Array(curLen);
+    const curBe = new Int32Array(curLen);
+    const curRm = new Float64Array(curLen);
+    const curRe = new Int32Array(curLen);
+
+    const packed = new Float32Array(curLen * 8);
+    let levelValid = 0;
+
+    for (let i = 0; i < curLen; i++) {
+      const i1 = i * 2;
+      const i2 = i1 + 1;
+      const r1m = prevRm[i1];
+      const r2m = prevRm[i2];
+
+      if (r1m <= 0 || r2m <= 0) {
+        curRm[i] = 0;
+        curRe[i] = -1000000;
+        packed[i * 8 + 6] = 0;
+        packed[i * 8 + 7] = -1000000;
+        continue;
+      }
+
+      const A1 = { x: prevAx[i1], y: prevAy[i1], e: prevAe[i1] };
+      const B1 = { x: prevBx[i1], y: prevBy[i1], e: prevBe[i1] };
+      const A2 = { x: prevAx[i2], y: prevAy[i2], e: prevAe[i2] };
+      const B2 = { x: prevBx[i2], y: prevBy[i2], e: prevBe[i2] };
+      const r1 = { m: r1m, e: prevRe[i1] };
+      const r2 = { m: r2m, e: prevRe[i2] };
+
+      // Validity check: |A1|*r + |B1|*dcMax < r2 => r < (r2 - |B1|*dcMax) / |A1|
+      const absB1 = fecAbs(B1);
+      const b1Dc = feMul(absB1, dcMaxFE);
+      if (!feLt(b1Dc, r2)) {
+        curRm[i] = 0;
+        curRe[i] = -1000000;
+        packed[i * 8 + 6] = 0;
+        packed[i * 8 + 7] = -1000000;
+        continue;
+      }
+
+      const absA1 = fecAbs(A1);
+      if (absA1.m <= 0) {
+        curRm[i] = 0;
+        curRe[i] = -1000000;
+        packed[i * 8 + 6] = 0;
+        packed[i * 8 + 7] = -1000000;
+        continue;
+      }
+
+      const rem = feSub(r2, b1Dc);
+      const rBound = feDiv(rem, absA1);
+      const r = feMin(r1, rBound);
+
+      if (r.m <= 0) {
+        curRm[i] = 0;
+        curRe[i] = -1000000;
+        packed[i * 8 + 6] = 0;
+        packed[i * 8 + 7] = -1000000;
+        continue;
+      }
+
+      // Merged coefficients: A = A2 * A1, B = A2 * B1 + B2
+      const A = fecMul(A2, A1);
+      const B = fecAdd(fecMul(A2, B1), B2);
+
+      curAx[i] = A.x;
+      curAy[i] = A.y;
+      curAe[i] = A.e;
+      curBx[i] = B.x;
+      curBy[i] = B.y;
+      curBe[i] = B.e;
+      curRm[i] = r.m;
+      curRe[i] = r.e;
+
+      const base = i * 8;
+      packed[base + 0] = A.x;
+      packed[base + 1] = A.y;
+      packed[base + 2] = B.x;
+      packed[base + 3] = B.y;
+      packed[base + 4] = A.e;
+      packed[base + 5] = B.e;
+      packed[base + 6] = r.m;
+      packed[base + 7] = r.e;
+      levelValid++;
+    }
+
+    if (levelValid === 0) {
+      // Higher levels cannot have any valid nodes once a level has none
+      break;
+    }
+
+    levelOffsets[k] = totalNodes;
+    levelCounts[k] = curLen;
+    levelArrays.push(packed);
+    totalNodes += curLen;
+    validNodes += levelValid;
+    maxLevel = k;
+
+    prevLen = curLen;
+    prevAx = curAx;
+    prevAy = curAy;
+    prevAe = curAe;
+    prevBx = curBx;
+    prevBy = curBy;
+    prevBe = curBe;
+    prevRm = curRm;
+    prevRe = curRe;
+
+    if (performance.now() - lastYield > 16) {
+      await yieldToEventLoop();
+      if (jobId !== activeJobId) return null;
+      lastYield = performance.now();
+    }
+  }
+
+  const blaData = new Float32Array(Math.max(1, totalNodes) * 8);
+  let writeOffset = 0;
+  for (const arr of levelArrays) {
+    blaData.set(arr, writeOffset);
+    writeOffset += arr.length;
+  }
+
+  return {
+    blaData,
+    levelOffsets,
+    levelCounts,
+    maxLevel,
+    nodeCount: totalNodes,
+    validNodes,
+  };
+}
+
+self.onmessage = async (e) => {
+  const msg = e.data;
+  if (msg.type === 'cancel') {
+    activeJobId = msg.jobId || activeJobId + 1;
+    return;
+  }
+  if (msg.type !== 'compute') return;
+
+  const {
+    jobId,
+    centerRe,
+    centerIm,
+    precision,
+    maxIter,
+    boxRadiusFE,
+    useNewton,
+    useBLA,
+  } = msg;
+
+  activeJobId = jobId;
+  const tStart = performance.now();
+
+  let refRe = centerRe;
+  let refIm = centerIm;
+  let foundPeriod = 0;
+  let newtonMs = 0;
+
+  if (useNewton) {
+    const tN = performance.now();
+    const nuc = await findNucleusNewtonRaphson(
+      centerRe,
+      centerIm,
+      precision,
+      boxRadiusFE,
+      maxIter,
+      jobId
+    );
+    if (jobId !== activeJobId) return;
+    newtonMs = performance.now() - tN;
+    if (nuc) {
+      refRe = nuc.re;
+      refIm = nuc.im;
+      foundPeriod = nuc.period;
+    }
+  }
+
+  // Offset from reference point to viewport center: center - ref (exact in BigFixed!)
+  const offsetReFE = bfToFloatExp(centerRe - refRe, precision);
+  const offsetImFE = bfToFloatExp(centerIm - refIm, precision);
+  const refOffsetFEC = bfComplexToFEC(centerRe - refRe, centerIm - refIm, precision);
+
+  // Max |dc| across viewport = |center - ref| + 1.05 * boxRadius
+  const dcMaxFE = feAdd(fecAbs(refOffsetFEC), feScale(boxRadiusFE, 1.05));
+
+  // Compute arbitrary-precision reference orbit
+  const tOrbit = performance.now();
+  const orbitRes = await computeReferenceOrbit(
+    refRe,
+    refIm,
+    precision,
+    maxIter,
+    foundPeriod,
+    jobId
+  );
+  if (!orbitRes || jobId !== activeJobId) return;
+  const orbitMs = performance.now() - tOrbit;
+
+  // Build BLA tree
+  let blaRes = {
+    blaData: new Float32Array(8),
+    levelOffsets: new Int32Array(24),
+    levelCounts: new Int32Array(24),
+    maxLevel: 0,
+    nodeCount: 0,
+    validNodes: 0,
+  };
+  let blaMs = 0;
+  if (useBLA && orbitRes.refLen >= 4) {
+    const tBla = performance.now();
+    const built = await buildBLATree(orbitRes.orbit, orbitRes.refLen, dcMaxFE, jobId);
+    if (!built || jobId !== activeJobId) return;
+    blaRes = built;
+    blaMs = performance.now() - tBla;
+  }
+
+  const totalMs = performance.now() - tStart;
+
+  // Transfer typed arrays with zero-copy transferables
+  self.postMessage(
+    {
+      type: 'result',
+      jobId,
+      orbit: orbitRes.orbit,
+      refLen: orbitRes.refLen,
+      refEscaped: orbitRes.escaped,
+      foundPeriod,
+      offsetReFE,
+      offsetImFE,
+      blaData: blaRes.blaData,
+      blaOffsets: blaRes.levelOffsets,
+      blaCounts: blaRes.levelCounts,
+      blaMaxLevel: blaRes.maxLevel,
+      blaNodeCount: blaRes.nodeCount,
+      blaValidNodes: blaRes.validNodes,
+      timings: {
+        newtonMs,
+        orbitMs,
+        blaMs,
+        totalMs,
+      },
+    },
+    [
+      orbitRes.orbit.buffer,
+      blaRes.blaData.buffer,
+      blaRes.levelOffsets.buffer,
+      blaRes.levelCounts.buffer,
+    ]
+  );
+};

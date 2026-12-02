@@ -1,0 +1,779 @@
+// WebGL2 GLSL ES 3.00 Shaders for:
+// 1. Fullscreen quad vertex shader
+// 2. Direct GPU compute shader (cardioid/bulb bailout + 3-mul squaring + Brent periodicity)
+// 3. Perturbation compute shader (FloatExp2 arbitrary exponent + Zhuoran rebasing + BLA binary tree skipping)
+// 4. Cache reprojection / pan-reuse shader (copies already-computed pixels across viewport shifts)
+// 5. Display shader (hierarchical Bayer progressive fallback + cached viewport backdrop + gradient + 3D relief lighting)
+// 6. SSAA accumulation shader (progressive multi-sample RGB blending)
+
+export const FULLSCREEN_VS = `#version 300 es
+precision highp float;
+const vec2 POS[3] = vec2[3](
+  vec2(-1.0, -1.0),
+  vec2( 3.0, -1.0),
+  vec2(-1.0,  3.0)
+);
+void main() {
+  gl_Position = vec4(POS[gl_VertexID], 0.0, 1.0);
+}
+`;
+
+// ============================================================================
+// Direct Shallow-Zoom Compute Shader (Float32 + Cardioid/Bulb + Brent Cycle)
+// ============================================================================
+export const DIRECT_COMPUTE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uStateA;
+uniform highp isampler2D uStateB;
+uniform sampler2D uResult;
+
+uniform ivec2 uScreenSize;
+uniform ivec2 uTileSize;
+uniform vec2 uCenter;      // Complex center (re, im)
+uniform float uPixelStep;  // Complex units per pixel
+uniform vec2 uJitter;      // Subpixel AA jitter in [-0.5, 0.5]
+uniform int uMaxIter;
+uniform int uBatchIters;
+
+layout(location = 0) out vec4 outStateA;
+layout(location = 1) out ivec4 outStateB;
+layout(location = 2) out vec4 outResult;
+
+void main() {
+  ivec2 aCoord = ivec2(gl_FragCoord.xy);
+  vec4 stA = texelFetch(uStateA, aCoord, 0);
+  ivec4 stB = texelFetch(uStateB, aCoord, 0);
+  vec4 res = texelFetch(uResult, aCoord, 0);
+
+  int status = stB.w;
+  // Status: 0 = uninit, 1 = active, 2 = escaped, 3 = interior, 4 = maxed
+  if (status == 2 || status == 3) {
+    outStateA = stA;
+    outStateB = stB;
+    outResult = res;
+    return;
+  }
+  if (status == 4 && stB.z >= uMaxIter) {
+    outStateA = stA;
+    outStateB = stB;
+    outResult = res;
+    return;
+  }
+
+  // Inverse Bayer atlas mapping: (ax, ay) -> screen (px, py)
+  int ox = aCoord.x / uTileSize.x;
+  int oy = aCoord.y / uTileSize.y;
+  int tx = aCoord.x - ox * uTileSize.x;
+  int ty = aCoord.y - oy * uTileSize.y;
+  int px = (tx << 3) | ox;
+  int py = (ty << 3) | oy;
+
+  if (px >= uScreenSize.x || py >= uScreenSize.y) {
+    outStateA = stA;
+    outStateB = ivec4(0, 0, 0, 3);
+    outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+    return;
+  }
+
+  vec2 c = uCenter + vec2(
+    (float(px) + 0.5 + uJitter.x - 0.5 * float(uScreenSize.x)) * uPixelStep,
+    (float(py) + 0.5 + uJitter.y - 0.5 * float(uScreenSize.y)) * uPixelStep
+  );
+
+  float zx, zy, oxz, oyz;
+  int periodLimit, periodStep, iter;
+
+  if (status == 0) {
+    // Analytical cardioid & period-2 bulb interior check (0-iteration bailout!)
+    float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
+    if (q * (q + (c.x - 0.25)) <= 0.25 * c.y * c.y) {
+      outStateA = vec4(0.0);
+      outStateB = ivec4(0, 0, uMaxIter, 3);
+      outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+      return;
+    }
+    float b = (c.x + 1.0) * (c.x + 1.0) + c.y * c.y;
+    if (b <= 0.0625) {
+      outStateA = vec4(0.0);
+      outStateB = ivec4(0, 0, uMaxIter, 3);
+      outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+      return;
+    }
+    zx = 0.0;
+    zy = 0.0;
+    oxz = 0.0;
+    oyz = 0.0;
+    periodLimit = 8;
+    periodStep = 0;
+    iter = 0;
+    status = 1;
+  } else {
+    zx = stA.x;
+    zy = stA.y;
+    oxz = stA.z;
+    oyz = stA.w;
+    periodLimit = stB.x;
+    periodStep = stB.y;
+    iter = stB.z;
+    status = 1;
+  }
+
+  int targetIter = min(uMaxIter, iter + uBatchIters);
+  float smoothVal = -1.0;
+
+  while (iter < targetIter) {
+    // 3-multiply complex squaring (x2, y2, xy) yielding |z|^2 for free
+    float x2 = zx * zx;
+    float y2 = zy * zy;
+    float r2 = x2 + y2;
+    if (r2 > 65536.0) {
+      smoothVal = float(iter) + 1.0 - log2(0.5 * log2(max(r2, 4.0)));
+      status = 2;
+      break;
+    }
+    zy = 2.0 * zx * zy + c.y;
+    zx = x2 - y2 + c.x;
+    iter++;
+
+    // Brent's periodicity / cycle detection for fast interior bailout
+    float dx = zx - oxz;
+    float dy = zy - oyz;
+    if (dx * dx + dy * dy < 1e-13) {
+      status = 3;
+      smoothVal = -1.0;
+      break;
+    }
+    periodStep++;
+    if (periodStep >= periodLimit) {
+      periodStep = 0;
+      periodLimit = min(periodLimit << 1, 2048);
+      oxz = zx;
+      oyz = zy;
+    }
+  }
+
+  if (status == 1 && iter >= uMaxIter) {
+    status = 4; // Maxed out (can resume if maxIter is increased)
+    smoothVal = -1.0;
+  }
+
+  outStateA = vec4(zx, zy, oxz, oyz);
+  outStateB = ivec4(periodLimit, periodStep, iter, status);
+  outResult = (status >= 2) ? vec4(smoothVal, 1.0, 0.0, 0.0) : res;
+}
+`;
+
+// ============================================================================
+// Arbitrary-Precision Perturbation Compute Shader
+// FloatExp2 + Zhuoran Rebasing + BLA Binary Tree Iteration Skipping
+// ============================================================================
+export const PERTURB_COMPUTE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uStateA;
+uniform highp isampler2D uStateB;
+uniform sampler2D uResult;
+
+uniform sampler2D uOrbitTex;   // RG32F, width 2048: Z_m = (re, im)
+uniform sampler2D uBlaTex;     // RGBA32F, width 2048 (2 texels per node)
+uniform int uRefLen;
+uniform int uUseBLA;
+uniform int uBlaMaxLevel;
+uniform int uBlaOffsets[24];
+uniform int uBlaCounts[24];
+
+uniform ivec2 uScreenSize;
+uniform ivec2 uTileSize;
+// Offset from reference point to viewport center in FloatExp (separate re, im)
+uniform float uOffReM;
+uniform int uOffReE;
+uniform float uOffImM;
+uniform int uOffImE;
+// Pixel spacing in FloatExp
+uniform float uPixelStepM;
+uniform int uPixelStepE;
+uniform vec2 uJitter;
+
+uniform int uMaxIter;
+uniform int uBatchIters;
+
+layout(location = 0) out vec4 outStateA;
+layout(location = 1) out ivec4 outStateB;
+layout(location = 2) out vec4 outResult;
+
+const int ZERO_EXP = -1000000;
+
+struct FE2 {
+  vec2 v;
+  int e;
+};
+
+FE2 feNormalize(vec2 v, int e) {
+  float m = max(abs(v.x), abs(v.y));
+  if (m == 0.0 || e <= -500000) {
+    return FE2(vec2(0.0), ZERO_EXP);
+  }
+  int bits = floatBitsToInt(m);
+  int de = ((bits >> 23) & 0xFF) - 127;
+  if (de == -127) {
+    // Subnormal float: boost by 2^24
+    v *= 16777216.0;
+    e -= 24;
+    m = max(abs(v.x), abs(v.y));
+    de = ((floatBitsToInt(m) >> 23) & 0xFF) - 127;
+  }
+  if (de != 0) {
+    int shiftExp = clamp(127 - de, 1, 254);
+    float s = intBitsToFloat(shiftExp << 23);
+    v *= s;
+    e += de;
+  }
+  return FE2(v, e);
+}
+
+FE2 feFromScalars(float xm, int xe, float ym, int ye) {
+  bool xz = (xm == 0.0 || xe <= -500000);
+  bool yz = (ym == 0.0 || ye <= -500000);
+  if (xz && yz) return FE2(vec2(0.0), ZERO_EXP);
+  if (xz) return feNormalize(vec2(0.0, ym), ye);
+  if (yz) return feNormalize(vec2(xm, 0.0), xe);
+  int maxE = max(xe, ye);
+  int dx = xe - maxE;
+  int dy = ye - maxE;
+  float x = (dx < -26) ? 0.0 : xm * intBitsToFloat((127 + dx) << 23);
+  float y = (dy < -26) ? 0.0 : ym * intBitsToFloat((127 + dy) << 23);
+  return feNormalize(vec2(x, y), maxE);
+}
+
+FE2 feAdd(FE2 a, FE2 b) {
+  if (a.e <= -500000) return b;
+  if (b.e <= -500000) return a;
+  if (b.e > a.e) {
+    FE2 tmp = a;
+    a = b;
+    b = tmp;
+  }
+  int diff = b.e - a.e; // <= 0
+  if (diff < -26) return a;
+  float s = intBitsToFloat((127 + diff) << 23);
+  return feNormalize(a.v + b.v * s, a.e);
+}
+
+FE2 feMul(FE2 a, FE2 b) {
+  if (a.e <= -500000 || b.e <= -500000) return FE2(vec2(0.0), ZERO_EXP);
+  vec2 p = vec2(a.v.x * b.v.x - a.v.y * b.v.y, a.v.x * b.v.y + a.v.y * b.v.x);
+  return feNormalize(p, a.e + b.e);
+}
+
+FE2 feMulVec2(vec2 z, FE2 a) {
+  if (a.e <= -500000 || (z.x == 0.0 && z.y == 0.0)) return FE2(vec2(0.0), ZERO_EXP);
+  vec2 p = vec2(z.x * a.v.x - z.y * a.v.y, z.x * a.v.y + z.y * a.v.x);
+  return feNormalize(p, a.e);
+}
+
+FE2 feSquare(FE2 a) {
+  if (a.e <= -500000) return FE2(vec2(0.0), ZERO_EXP);
+  // 2-multiply complex squaring
+  vec2 p = vec2((a.v.x + a.v.y) * (a.v.x - a.v.y), 2.0 * a.v.x * a.v.y);
+  return feNormalize(p, a.e * 2);
+}
+
+bool feMagLess(FE2 a, FE2 b) {
+  if (b.e <= -500000) return false;
+  if (a.e <= -500000) return true;
+  int diff = a.e - b.e;
+  if (diff <= -2) return true;
+  if (diff >= 2) return false;
+  float s = intBitsToFloat((127 + diff) << 23);
+  return dot(a.v, a.v) * s * s < dot(b.v, b.v);
+}
+
+bool feMagLessScalar(FE2 d, float rM, int rE) {
+  if (rM <= 0.0) return false;
+  if (d.e <= -500000) return true;
+  int diff = d.e - rE;
+  if (diff <= -2) return true;
+  if (diff >= 1) return false;
+  float s = intBitsToFloat((127 + diff) << 23);
+  return dot(d.v, d.v) * s * s < rM * rM;
+}
+
+bool feIsEscaped(FE2 z, out float log2Mag) {
+  log2Mag = 0.0;
+  if (z.e < 7) return false;
+  if (z.e >= 9) {
+    log2Mag = float(z.e) + 0.5 * log2(max(dot(z.v, z.v), 1.0));
+    return true;
+  }
+  // z.e is 7 or 8: check |z|^2 > 65536 (R = 256, log2(R) = 8)
+  float s = intBitsToFloat((127 + z.e) << 23);
+  vec2 zv = z.v * s;
+  float r2 = dot(zv, zv);
+  if (r2 > 65536.0) {
+    log2Mag = 0.5 * log2(r2);
+    return true;
+  }
+  return false;
+}
+
+vec2 fetchOrbit(int idx) {
+  int x = idx & 2047;
+  int y = idx >> 11;
+  return texelFetch(uOrbitTex, ivec2(x, y), 0).rg;
+}
+
+void fetchBLA(int nodeIdx, out vec4 t0, out vec4 t1) {
+  int tx = (nodeIdx & 1023) << 1;
+  int ty = nodeIdx >> 10;
+  t0 = texelFetch(uBlaTex, ivec2(tx, ty), 0);
+  t1 = texelFetch(uBlaTex, ivec2(tx + 1, ty), 0);
+}
+
+// Fast trailing zero count for positive int m < 2^24
+int ctzPos(int m) {
+  int lb = m & -m;
+  return ((floatBitsToInt(float(lb)) >> 23) & 0xFF) - 127;
+}
+
+void main() {
+  ivec2 aCoord = ivec2(gl_FragCoord.xy);
+  vec4 stA = texelFetch(uStateA, aCoord, 0);
+  ivec4 stB = texelFetch(uStateB, aCoord, 0);
+  vec4 res = texelFetch(uResult, aCoord, 0);
+
+  int status = stB.w;
+  if (status == 2 || status == 3) {
+    outStateA = stA;
+    outStateB = stB;
+    outResult = res;
+    return;
+  }
+  if (status == 4 && stB.z >= uMaxIter) {
+    outStateA = stA;
+    outStateB = stB;
+    outResult = res;
+    return;
+  }
+
+  // Inverse Bayer atlas mapping
+  int ox = aCoord.x / uTileSize.x;
+  int oy = aCoord.y / uTileSize.y;
+  int tx = aCoord.x - ox * uTileSize.x;
+  int ty = aCoord.y - oy * uTileSize.y;
+  int px = (tx << 3) | ox;
+  int py = (ty << 3) | oy;
+
+  if (px >= uScreenSize.x || py >= uScreenSize.y) {
+    outStateA = stA;
+    outStateB = ivec4(ZERO_EXP, 0, 0, 3);
+    outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+    return;
+  }
+
+  // Compute exact pixel offset dc = (center - ref) + pixelDelta in FloatExp2
+  vec2 pixOff = vec2(
+    float(px) + 0.5 + uJitter.x - 0.5 * float(uScreenSize.x),
+    float(py) + 0.5 + uJitter.y - 0.5 * float(uScreenSize.y)
+  );
+  FE2 pixFE = feNormalize(pixOff * uPixelStepM, uPixelStepE);
+  FE2 refOffFE = feFromScalars(uOffReM, uOffReE, uOffImM, uOffImE);
+  FE2 dc = feAdd(refOffFE, pixFE);
+
+  FE2 delta;
+  int m;
+  int iter;
+
+  if (status == 0) {
+    delta = FE2(vec2(0.0), ZERO_EXP);
+    m = 0;
+    iter = 0;
+    status = 1;
+  } else {
+    delta = FE2(stA.xy, stB.x);
+    m = stB.y;
+    iter = stB.z;
+    status = 1;
+  }
+
+  // Note: each step in uBatchIters can skip MANY iterations when BLA hits!
+  int stepBudget = uBatchIters;
+  float smoothVal = -1.0;
+
+  for (int s = 0; s < stepBudget; s++) {
+    if (iter >= uMaxIter) {
+      status = 4;
+      smoothVal = -1.0;
+      break;
+    }
+
+    bool skipped = false;
+    if (uUseBLA != 0 && m > 0 && uBlaMaxLevel > 0) {
+      int maxK = min(uBlaMaxLevel, ctzPos(m));
+      for (int k = maxK; k >= 1; k--) {
+        int skipLen = 1 << k;
+        if (iter + skipLen > uMaxIter) continue;
+        int idx = m >> k;
+        if (idx >= uBlaCounts[k]) continue;
+
+        vec4 t0, t1;
+        fetchBLA(uBlaOffsets[k] + idx, t0, t1);
+        float rM = t1.z;
+        int rE = int(t1.w);
+        if (feMagLessScalar(delta, rM, rE)) {
+          FE2 A = FE2(t0.xy, int(t1.x));
+          FE2 B = FE2(t0.zw, int(t1.y));
+          delta = feAdd(feMul(A, delta), feMul(B, dc));
+          m += skipLen;
+          iter += skipLen;
+          skipped = true;
+          break;
+        }
+      }
+    }
+
+    if (!skipped) {
+      vec2 Zm = fetchOrbit(m);
+      // delta_{n+1} = 2 * Z_m * delta_n + delta_n^2 + dc
+      FE2 term1 = feMulVec2(2.0 * Zm, delta);
+      FE2 term2 = feSquare(delta);
+      delta = feAdd(feAdd(term1, term2), dc);
+      m += 1;
+      iter += 1;
+    }
+
+    // Reconstruct full z = Z_m + delta
+    vec2 Znext = fetchOrbit(m);
+    FE2 z = feAdd(feNormalize(Znext, 0), delta);
+
+    float log2Mag;
+    if (feIsEscaped(z, log2Mag)) {
+      smoothVal = float(iter) + 1.0 - log2(max(log2Mag, 1.0));
+      status = 2;
+      break;
+    }
+
+    // Zhuoran Rebasing: exact reset to Z_0 = 0 whenever |z| < |delta| or m >= uRefLen
+    if (m >= uRefLen || feMagLess(z, delta)) {
+      delta = z;
+      m = 0;
+    }
+  }
+
+  if (status == 1 && iter >= uMaxIter) {
+    status = 4;
+    smoothVal = -1.0;
+  }
+
+  outStateA = vec4(delta.v.x, delta.v.y, 0.0, 0.0);
+  outStateB = ivec4(delta.e, m, iter, status);
+  outResult = (status >= 2) ? vec4(smoothVal, 1.0, 0.0, 0.0) : res;
+}
+`;
+
+// ============================================================================
+// Viewport Cache Reprojection Shader (Exact Pixel Reuse on Pan!)
+// Copies DONE pixels from previous frame's Bayer atlas into shifted coordinates.
+// ============================================================================
+export const REPROJECT_CACHE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uPrevStateA;
+uniform highp isampler2D uPrevStateB;
+uniform sampler2D uPrevResult;
+
+uniform ivec2 uScreenSize;
+uniform ivec2 uTileSize;
+uniform ivec2 uPrevScreenSize;
+uniform ivec2 uPrevTileSize;
+uniform ivec2 uPixelShift; // oldPx = newPx + shift.x, oldPy = newPy + shift.y
+uniform int uKeepState;    // 1 if exact same reference orbit & mode (can even keep ACTIVE/MAXED), 0 if only DONE results
+
+layout(location = 0) out vec4 outStateA;
+layout(location = 1) out ivec4 outStateB;
+layout(location = 2) out vec4 outResult;
+
+void main() {
+  ivec2 aCoord = ivec2(gl_FragCoord.xy);
+  int ox = aCoord.x / uTileSize.x;
+  int oy = aCoord.y / uTileSize.y;
+  int tx = aCoord.x - ox * uTileSize.x;
+  int ty = aCoord.y - oy * uTileSize.y;
+  int px = (tx << 3) | ox;
+  int py = (ty << 3) | oy;
+
+  int oldPx = px + uPixelShift.x;
+  int oldPy = py + uPixelShift.y;
+
+  if (px < uScreenSize.x && py < uScreenSize.y &&
+      oldPx >= 0 && oldPx < uPrevScreenSize.x &&
+      oldPy >= 0 && oldPy < uPrevScreenSize.y) {
+    int oox = oldPx & 7;
+    int ooy = oldPy & 7;
+    int otx = oldPx >> 3;
+    int oty = oldPy >> 3;
+    ivec2 oldACoord = ivec2(oox * uPrevTileSize.x + otx, ooy * uPrevTileSize.y + oty);
+
+    ivec4 prevB = texelFetch(uPrevStateB, oldACoord, 0);
+    int st = prevB.w;
+    bool validReuse = (st == 2 || st == 3) || (uKeepState != 0 && (st == 1 || st == 4));
+    if (validReuse) {
+      outStateA = texelFetch(uPrevStateA, oldACoord, 0);
+      outStateB = prevB;
+      outResult = texelFetch(uPrevResult, oldACoord, 0);
+      return;
+    }
+  }
+
+  outStateA = vec4(0.0);
+  outStateB = ivec4(-1000000, 0, 0, 0); // UNINITIALIZED
+  outResult = vec4(0.0);
+}
+`;
+
+// ============================================================================
+// Display Shader: Hierarchical Bayer Fallback + Cached Backdrop + Gradient + 3D Relief
+// ============================================================================
+export const DISPLAY_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uResultTex;       // Current Bayer atlas results
+uniform highp isampler2D uStateBTex;// Current Bayer atlas status
+uniform sampler2D uGradientTex;     // 512x1 RGBA8 custom gradient lookup
+uniform sampler2D uCacheTex;        // Previous rendered RGB snapshot for smooth pan/zoom backdrop
+uniform sampler2D uAaAccumTex;      // Accumulated SSAA RGB (when uUseAA == 1)
+
+uniform ivec2 uScreenSize;
+uniform ivec2 uTileSize;
+uniform vec2 uCanvasSize;
+
+uniform int uHasCache;
+uniform vec2 uCacheOffset;  // UV offset: cacheUV = screenUV * uCacheScale + uCacheOffset
+uniform float uCacheScale;
+
+uniform int uUseAA;         // 1 when displaying finalized/progressive SSAA accumulation
+uniform float uGradScale;
+uniform float uGradOffset;
+uniform int uColorCurve;    // 0 = Log, 1 = Sqrt, 2 = Linear
+uniform int uWrapMode;      // 0 = Cyclic, 1 = Mirror
+uniform float uRelief;      // 0..1 3D Blinn-Phong slope lighting strength
+uniform float uLightAngle;  // Light azimuth in radians
+uniform vec3 uInteriorColor;
+uniform int uShadeToAA;     // 1 when shading current atlas pass into AA accumulator
+uniform int uResetAA;       // 1 on sample 0 of AA accumulation (don't add previous)
+
+out vec4 fragColor;
+
+vec4 fetchAtlasResult(int px, int py, out int status) {
+  int cx = clamp(px, 0, uScreenSize.x - 1);
+  int cy = clamp(py, 0, uScreenSize.y - 1);
+  int ox = cx & 7;
+  int oy = cy & 7;
+  int tx = cx >> 3;
+  int ty = cy >> 3;
+  ivec2 ac = ivec2(ox * uTileSize.x + tx, oy * uTileSize.y + ty);
+  status = texelFetch(uStateBTex, ac, 0).w;
+  return texelFetch(uResultTex, ac, 0);
+}
+
+// Resolve pixel from finest DONE tier (1x1 -> 2x2 -> 4x4 -> 8x8)
+bool resolvePixel(int px, int py, out float smoothIter, out int resolvedStride, out ivec2 resolvedCoord) {
+  int st;
+  vec4 r = fetchAtlasResult(px, py, st);
+  if (st >= 2) {
+    smoothIter = r.x;
+    resolvedStride = 1;
+    resolvedCoord = ivec2(px, py);
+    return true;
+  }
+  ivec2 p2 = ivec2(px & ~1, py & ~1);
+  r = fetchAtlasResult(p2.x, p2.y, st);
+  if (st >= 2) {
+    smoothIter = r.x;
+    resolvedStride = 2;
+    resolvedCoord = p2;
+    return true;
+  }
+  ivec2 p4 = ivec2(px & ~3, py & ~3);
+  r = fetchAtlasResult(p4.x, p4.y, st);
+  if (st >= 2) {
+    smoothIter = r.x;
+    resolvedStride = 4;
+    resolvedCoord = p4;
+    return true;
+  }
+  ivec2 p8 = ivec2(px & ~7, py & ~7);
+  r = fetchAtlasResult(p8.x, p8.y, st);
+  if (st >= 2) {
+    smoothIter = r.x;
+    resolvedStride = 8;
+    resolvedCoord = p8;
+    return true;
+  }
+  smoothIter = -1.0;
+  resolvedStride = 8;
+  resolvedCoord = p8;
+  return false;
+}
+
+float mapIter(float nu) {
+  if (uColorCurve == 0) {
+    // Logarithmic curve: lush detail across huge iteration ranges
+    return log(1.0 + max(nu, 0.0)) * 0.35 * uGradScale + uGradOffset;
+  } else if (uColorCurve == 1) {
+    // Square root curve: balanced mid-range filaments
+    return sqrt(max(nu, 0.0)) * 0.12 * uGradScale + uGradOffset;
+  } else {
+    // Linear curve: classic rapid cycling
+    return max(nu, 0.0) * 0.025 * uGradScale + uGradOffset;
+  }
+}
+
+vec3 sampleGradient(float t) {
+  float u;
+  if (uWrapMode == 0) {
+    u = fract(t);
+  } else {
+    float f = fract(t * 0.5) * 2.0;
+    u = f <= 1.0 ? f : (2.0 - f);
+  }
+  return texture(uGradientTex, vec2(u, 0.5)).rgb;
+}
+
+vec3 shadeSmooth(float smoothIter, int stride, ivec2 baseCoord) {
+  if (smoothIter < 0.0) {
+    return uInteriorColor;
+  }
+  float t = mapIter(smoothIter);
+  vec3 col = sampleGradient(t);
+
+  if (uRelief > 0.001) {
+    int stR, stL, stU, stD;
+    vec4 rR = fetchAtlasResult(baseCoord.x + stride, baseCoord.y, stR);
+    vec4 rL = fetchAtlasResult(baseCoord.x - stride, baseCoord.y, stL);
+    vec4 rU = fetchAtlasResult(baseCoord.x, baseCoord.y + stride, stU);
+    vec4 rD = fetchAtlasResult(baseCoord.x, baseCoord.y - stride, stD);
+
+    float hC = log(1.0 + smoothIter);
+    float hR = (stR >= 2 && rR.x >= 0.0) ? log(1.0 + rR.x) : hC;
+    float hL = (stL >= 2 && rL.x >= 0.0) ? log(1.0 + rL.x) : hC;
+    float hU = (stU >= 2 && rU.x >= 0.0) ? log(1.0 + rU.x) : hC;
+    float hD = (stD >= 2 && rD.x >= 0.0) ? log(1.0 + rD.x) : hC;
+
+    float invScale = 1.0 / float(stride);
+    float gx = (hR - hL) * 4.5 * invScale;
+    float gy = (hU - hD) * 4.5 * invScale;
+    vec3 normal = normalize(vec3(-gx, -gy, 1.0));
+
+    vec3 lightDir = normalize(vec3(cos(uLightAngle) * 0.72, sin(uLightAngle) * 0.72, 0.7));
+    vec3 viewDir = vec3(0.0, 0.0, 1.0);
+    vec3 halfDir = normalize(lightDir + viewDir);
+
+    float diff = clamp(dot(normal, lightDir), 0.0, 1.0);
+    float spec = pow(clamp(dot(normal, halfDir), 0.0, 1.0), 28.0);
+    float ambient = 0.28;
+
+    vec3 lit = col * (ambient + 0.88 * diff) + vec3(0.45) * spec;
+    col = mix(col, lit, uRelief);
+  }
+  return col;
+}
+
+void main() {
+  vec2 screenUV = gl_FragCoord.xy / uCanvasSize;
+
+  if (uUseAA != 0 && uShadeToAA == 0) {
+    vec4 acc = texture(uAaAccumTex, screenUV);
+    if (acc.a > 0.5) {
+      fragColor = vec4(acc.rgb / acc.a, 1.0);
+      return;
+    }
+  }
+
+  int px = int(floor(screenUV.x * float(uScreenSize.x)));
+  int py = int(floor(screenUV.y * float(uScreenSize.y)));
+
+  float smoothIter;
+  int stride;
+  ivec2 baseCoord;
+  bool resolved = resolvePixel(px, py, smoothIter, stride, baseCoord);
+
+  if (resolved) {
+    vec3 col = shadeSmooth(smoothIter, stride, baseCoord);
+    if (uShadeToAA != 0) {
+      vec4 prev = (uResetAA != 0) ? vec4(0.0) : texelFetch(uAaAccumTex, ivec2(gl_FragCoord.xy), 0);
+      fragColor = prev + vec4(col, 1.0);
+    } else {
+      fragColor = vec4(col, 1.0);
+    }
+    return;
+  }
+
+  // Pixel still computing in coarsest pass: seamlessly show reprojected viewport cache!
+  if (uHasCache != 0 && uShadeToAA == 0) {
+    vec2 cacheUV = screenUV * uCacheScale + uCacheOffset;
+    if (cacheUV.x >= 0.0 && cacheUV.x <= 1.0 && cacheUV.y >= 0.0 && cacheUV.y <= 1.0) {
+      fragColor = vec4(texture(uCacheTex, cacheUV).rgb, 1.0);
+      return;
+    }
+  }
+
+  vec3 fallback = uInteriorColor * 0.85 + vec3(0.02, 0.025, 0.04);
+  if (uShadeToAA != 0) {
+    vec4 prev = (uResetAA != 0) ? vec4(0.0) : texelFetch(uAaAccumTex, ivec2(gl_FragCoord.xy), 0);
+    fragColor = prev + vec4(fallback, 1.0);
+  } else {
+    fragColor = vec4(fallback, 1.0);
+  }
+}
+`;
+
+// ============================================================================
+// Pure Cache Blit Shader (Used during active smooth pan/zoom gestures at 60fps
+// and to snapshot the displayed image into the Viewport Cache texture)
+// ============================================================================
+export const CACHE_BLIT_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D uTex;
+uniform vec2 uCanvasSize;
+uniform vec2 uOffset;
+uniform float uScale;
+uniform vec3 uBgColor;
+
+out vec4 fragColor;
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy / uCanvasSize) * uScale + uOffset;
+  if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+    fragColor = vec4(texture(uTex, uv).rgb, 1.0);
+  } else {
+    fragColor = vec4(uBgColor, 1.0);
+  }
+}
+`;
+
+// ============================================================================
+// Active Pixel Check Shader (paired with ANY_SAMPLES_PASSED_CONSERVATIVE query)
+// Discards all non-active pixels so GPU reports asynchronously when a tier finishes.
+// ============================================================================
+export const ACTIVE_CHECK_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform highp isampler2D uStateBTex;
+out vec4 fragColor;
+
+void main() {
+  int st = texelFetch(uStateBTex, ivec2(gl_FragCoord.xy), 0).w;
+  if (st != 0 && st != 1) {
+    discard;
+  }
+  fragColor = vec4(1.0);
+}
+`;
+
