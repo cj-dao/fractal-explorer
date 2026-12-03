@@ -29,6 +29,15 @@ import { GradientEditor, stopsToCssGradient } from './ui/gradientEditor.js';
 
 const BASE_SCALE = 3.0; // Height of viewport in complex plane at zoom = 1x
 const PERTURB_ZOOM_THRESHOLD = 2000; // Automatically switch to Perturbation + BLA at >= 2,000x zoom
+const MAX_ITER_LIMIT = 10000000; // 10M iterations max (ref orbit safely bounded by GPU MAX_TEXTURE_SIZE)
+const AUTO_ITER_LIMIT = 2000000;
+
+function roundIterSlider(raw) {
+  if (raw < 10000) return Math.round(raw / 10) * 10;
+  if (raw < 100000) return Math.round(raw / 100) * 100;
+  if (raw < 1000000) return Math.round(raw / 1000) * 1000;
+  return Math.round(raw / 10000) * 10000;
+}
 
 function hexToRgb01(hex) {
   const clean = hex.replace('#', '');
@@ -148,7 +157,7 @@ class FractalExplorerApp {
     if (zoomLog10 <= 0.5) return 600;
     // Smooth heuristic: grows super-linearly with zoom depth so deep features stay rich
     const raw = Math.round(600 + 220 * Math.pow(Math.max(0, zoomLog10), 1.38));
-    return Math.min(250000, Math.max(500, Math.round(raw / 50) * 50));
+    return Math.min(AUTO_ITER_LIMIT, Math.max(500, Math.round(raw / 50) * 50));
   }
 
   // ==========================================================================
@@ -279,7 +288,7 @@ class FractalExplorerApp {
     this.autoIterEl = document.getElementById('ctrl-auto-iter');
 
     const applyMaxIter = (val) => {
-      const clamped = Math.max(50, Math.min(500000, Math.round(val)));
+      const clamped = Math.max(50, Math.min(MAX_ITER_LIMIT, Math.round(val)));
       this.settings.maxIter = clamped;
       this.settings.autoIter = false;
       this.autoIterEl.checked = false;
@@ -289,11 +298,11 @@ class FractalExplorerApp {
     };
 
     this.maxIterSlider.addEventListener('input', () => {
-      const val = Math.round(Math.pow(10, parseFloat(this.maxIterSlider.value)) / 10) * 10;
-      this.maxIterNum.value = val;
+      const val = roundIterSlider(Math.pow(10, parseFloat(this.maxIterSlider.value)));
+      this.maxIterNum.value = Math.min(MAX_ITER_LIMIT, val);
     });
     this.maxIterSlider.addEventListener('change', () => {
-      const val = Math.round(Math.pow(10, parseFloat(this.maxIterSlider.value)) / 10) * 10;
+      const val = roundIterSlider(Math.pow(10, parseFloat(this.maxIterSlider.value)));
       applyMaxIter(val);
     });
     this.maxIterNum.addEventListener('change', () => {
@@ -858,7 +867,7 @@ class FractalExplorerApp {
       if (!re || !im || !Number.isFinite(z)) return false;
       this.viewport = this._makeViewport(re, im, z);
       const iter = parseInt(p.get('iter'), 10);
-      if (iter >= 50 && iter <= 500000) {
+      if (iter >= 50 && iter <= MAX_ITER_LIMIT) {
         this.settings.maxIter = iter;
         this.maxIterNum.value = iter;
         this.maxIterSlider.value = Math.log10(iter).toFixed(3);
@@ -935,6 +944,7 @@ class FractalExplorerApp {
       centerIm: this.viewport.centerIm,
       precision: this.viewport.precision,
       maxIter: this.settings.maxIter,
+      maxRefLen: this.renderer.maxRefLen,
       boxRadiusFE,
       useNewton: this.settings.useNewton,
       useBLA: this.settings.useBLA,

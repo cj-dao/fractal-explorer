@@ -227,13 +227,15 @@ async function findNucleusNewtonRaphson(cRe, cIm, P, boxRadiusFE, maxSearchIter,
  * Stores exact FloatExp2 quads [Zx_mant, Zy_mant, Z_exp, 0] in Float32Array for RGBA32F GPU texture,
  * preserving full 24-bit mantissa precision even when |Z_n| dips below 2^-52 or 2^-126 near periodic nuclei!
  */
-async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, jobId) {
+async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, maxRefLen, jobId) {
   const shiftP = BigInt(P);
   const shiftPm1 = BigInt(P - 1);
 
   // If we found an exact periodic nucleus of period p, Z_p ~ 0, so rebasing at m = p
-  // is exact and we only need p iterations!
-  const targetLen = knownPeriod > 0 ? Math.min(maxIter, knownPeriod) : maxIter;
+  // is exact and we only need p iterations! Otherwise cap at GPU-safe maxRefLen
+  // (Zhuoran rebasing handles all remaining iterations up to maxIter cleanly).
+  const safeCap = Math.max(1024, maxRefLen || 4000000);
+  const targetLen = Math.min(knownPeriod > 0 ? Math.min(maxIter, knownPeriod) : maxIter, safeCap);
 
   // +1 so Z[refLen] is always valid for rebasing check at m == refLen
   // 4 floats per orbit point: [xm, ym, exp, 0]
@@ -525,6 +527,7 @@ self.onmessage = async (e) => {
     centerIm,
     precision,
     maxIter,
+    maxRefLen,
     boxRadiusFE,
     useNewton,
     useBLA,
@@ -573,6 +576,7 @@ self.onmessage = async (e) => {
     precision,
     maxIter,
     foundPeriod,
+    maxRefLen,
     jobId
   );
   if (!orbitRes || jobId !== activeJobId) return;

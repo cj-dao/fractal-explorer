@@ -146,6 +146,10 @@ export class FractalRenderer {
       throw new Error('WebGL2 EXT_color_buffer_float extension is not supported on this GPU.');
     }
     this.hasFloatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
+    // Safe upper bound on reference orbit / BLA table length based on hardware MAX_TEXTURE_SIZE
+    // (uBlaTex holds 1024 BLA nodes/row; cap at 4,000,000 pts to keep VRAM & CPU prep reasonable)
+    this.maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+    this.maxRefLen = Math.min(4000000, this.maxTexSize * 1024 - 1024);
 
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
