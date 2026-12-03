@@ -30,6 +30,25 @@ import {
 
 const ESCAPE_R2 = 65536.0; // R = 256 for silky smooth escape coloring
 const BLA_EPS = Math.pow(2, -23); // Strictly below float32 mantissa noise
+const ZERO_EXP = -1000000;
+
+/**
+ * Convert a BigFixed complex pair (x, y) at precision P into normalized FloatExp2 { x, y, e }.
+ * Fast path uses bfToNumberFast when |z| >= 2^-18 (still retains >= 34 bits > float32's 24 bits);
+ * falls back to exact arbitrary-exponent bfComplexToFEC whenever |z| is tiny (e.g. near periodic dips!).
+ */
+function bfComplexToFastFEC(x, y, P) {
+  const zxf = bfToNumberFast(x, P);
+  const zyf = bfToNumberFast(y, P);
+  if (Math.abs(zxf) >= 1e-5 || Math.abs(zyf) >= 1e-5) {
+    return fecNormalize(zxf, zyf, 0);
+  }
+  if (x === 0n && y === 0n) {
+    return { x: 0, y: 0, e: ZERO_EXP };
+  }
+  const exact = bfComplexToFEC(x, y, P);
+  return exact.e <= ZERO_EXP ? { x: 0, y: 0, e: ZERO_EXP } : exact;
+}
 
 let activeJobId = 0;
 
@@ -60,54 +79,56 @@ async function findNucleusNewtonRaphson(cRe, cIm, P, boxRadiusFE, maxSearchIter,
   const shiftP = BigInt(P);
   const shiftPm1 = BigInt(P - 1);
 
-  // Step 1: Atom-domain / box-ball scan along the center orbit to find lowest candidate period
+  // Step 1: Atom-domain / box-ball scan along the center orbit to find lowest candidate period.
+  // Scan up to 50,000 iterations so deep mini-brots (e.g. period 8,007 at 10^32+) are caught!
   let x = 0n;
   let y = 0n;
   let rBall = { m: 0, e: -1000000000 }; // Starts at 0 (z_0 = 0 is exact)
   let candidatePeriod = 0;
 
-  const limit = Math.min(maxSearchIter, 6000);
+  const limit = Math.min(maxSearchIter, 50000);
   let lastYield = performance.now();
 
   for (let n = 1; n <= limit; n++) {
-    // Update z_n = z_{n-1}^2 + c using 2-mul BigInt squaring
-    const x2 = ((x + y) * (x - y)) >> shiftP;
-    const y2 = (x * y) >> shiftPm1;
-
-    // Update ball radius: r_{n} = 2*|z_{n-1}|*r_{n-1} + r_{n-1}^2 + r_box
-    const zxPrev = bfToNumberFast(x, P);
-    const zyPrev = bfToNumberFast(y, P);
-    const absZPrev = Math.hypot(zxPrev, zyPrev);
-
+    // Update ball radius: r_n = 2*|z_{n-1}|*r_{n-1} + r_{n-1}^2 + r_box
     if (rBall.m === 0) {
       rBall = boxRadiusFE;
     } else {
-      const lin = feMul(feFromNumber(2 * absZPrev), rBall);
+      const zPrevFEC = bfComplexToFastFEC(x, y, P);
+      const absZPrevFE = fecAbs(zPrevFEC);
+      const lin = feScale(feMul(absZPrevFE, rBall), 2.0);
       const quad = feMul(rBall, rBall);
       rBall = feAdd(feAdd(lin, quad), boxRadiusFE);
     }
 
+    // Update z_n = z_{n-1}^2 + c using 2-mul BigInt squaring
+    const x2 = ((x + y) * (x - y)) >> shiftP;
+    const y2 = (x * y) >> shiftPm1;
     x = x2 + cRe;
     y = y2 + cIm;
 
-    const zx = bfToNumberFast(x, P);
-    const zy = bfToNumberFast(y, P);
-    const r2 = zx * zx + zy * zy;
-    if (r2 > 16.0) {
-      break;
+    const zFEC = bfComplexToFastFEC(x, y, P);
+    if (zFEC.e >= 2) {
+      const zx = bfToNumberFast(x, P);
+      const zy = bfToNumberFast(y, P);
+      if (zx * zx + zy * zy > 16.0) break;
     }
 
     // Check if 0 is inside the ball of radius rBall around z_n: |z_n| < rBall
-    // Use FloatExp for exact small |z_n| comparison!
-    const zFEC = bfComplexToFEC(x, y, P);
     const absZFE = fecAbs(zFEC);
-
     if (n >= 2 && feLt(absZFE, rBall)) {
       candidatePeriod = n;
       break;
     }
 
     if ((n & 511) === 0 && performance.now() - lastYield > 16) {
+      self.postMessage({
+        type: 'progress',
+        jobId,
+        stage: 'newton',
+        done: n,
+        total: limit,
+      });
       await yieldToEventLoop();
       if (jobId !== activeJobId) return null;
       lastYield = performance.now();
@@ -132,11 +153,11 @@ async function findNucleusNewtonRaphson(cRe, cIm, P, boxRadiusFE, maxSearchIter,
     let dz = fecZero(); // dz_0 = 0
 
     for (let k = 0; k < candidatePeriod; k++) {
-      // dz_{k+1} = 2 * z_k * dz_k + 1 (in FloatExp)
+      // dz_{k+1} = 2 * z_k * dz_k + 1 (in exact FloatExp)
       if (k === 0) {
         dz = fecFromNumbers(1, 0);
       } else {
-        const zf = fecFromNumbers(bfToNumberFast(zx, P), bfToNumberFast(zy, P));
+        const zf = bfComplexToFastFEC(zx, zy, P);
         const twoZDz = fecMulReal(fecMul(zf, dz), 2.0);
         dz = fecAdd(twoZDz, fecFromNumbers(1, 0));
       }
@@ -203,7 +224,8 @@ async function findNucleusNewtonRaphson(cRe, cIm, P, boxRadiusFE, maxSearchIter,
 
 /**
  * Compute arbitrary-precision reference orbit Z_0, Z_1, ..., Z_M using 2-mul BigInt squaring.
- * Stores Float32 pairs [Zx, Zy] for WebGL2 texture upload.
+ * Stores exact FloatExp2 quads [Zx_mant, Zy_mant, Z_exp, 0] in Float32Array for RGBA32F GPU texture,
+ * preserving full 24-bit mantissa precision even when |Z_n| dips below 2^-52 or 2^-126 near periodic nuclei!
  */
 async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, jobId) {
   const shiftP = BigInt(P);
@@ -214,11 +236,14 @@ async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, jobI
   const targetLen = knownPeriod > 0 ? Math.min(maxIter, knownPeriod) : maxIter;
 
   // +1 so Z[refLen] is always valid for rebasing check at m == refLen
-  const orbit = new Float32Array((targetLen + 1) * 2);
+  // 4 floats per orbit point: [xm, ym, exp, 0]
+  const orbit = new Float32Array((targetLen + 1) * 4);
   let x = 0n;
   let y = 0n;
   orbit[0] = 0;
   orbit[1] = 0;
+  orbit[2] = ZERO_EXP;
+  orbit[3] = 0;
 
   let refLen = 0;
   let escaped = false;
@@ -232,15 +257,22 @@ async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, jobI
     x = nx + refRe;
     y = ny + refIm;
 
-    const zx = bfToNumberFast(x, P);
-    const zy = bfToNumberFast(y, P);
-    orbit[n * 2] = zx;
-    orbit[n * 2 + 1] = zy;
+    const zFEC = bfComplexToFastFEC(x, y, P);
+    const base = n * 4;
+    orbit[base] = zFEC.x;
+    orbit[base + 1] = zFEC.y;
+    orbit[base + 2] = zFEC.e;
+    orbit[base + 3] = 0;
     refLen = n;
 
-    if (zx * zx + zy * zy > ESCAPE_R2) {
-      escaped = true;
-      break;
+    if (zFEC.e >= 7) {
+      const s = Math.pow(2, zFEC.e);
+      const zx = zFEC.x * s;
+      const zy = zFEC.y * s;
+      if (zx * zx + zy * zy > ESCAPE_R2) {
+        escaped = true;
+        break;
+      }
     }
 
     if ((n & 1023) === 0 && performance.now() - lastYield > 16) {
@@ -258,7 +290,7 @@ async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, jobI
   }
 
   // Trim if escaped early
-  const finalOrbit = refLen < targetLen ? orbit.slice(0, (refLen + 1) * 2) : orbit;
+  const finalOrbit = refLen < targetLen ? orbit.slice(0, (refLen + 1) * 4) : orbit;
   return {
     orbit: finalOrbit,
     refLen,
@@ -301,24 +333,31 @@ async function buildBLATree(orbit, refLen, dcMaxFE, jobId) {
   prevRe[0] = -1000000;
 
   for (let m = 1; m < prevLen; m++) {
-    const zx = orbit[m * 2];
-    const zy = orbit[m * 2 + 1];
-    const r2 = zx * zx + zy * zy;
-    if (r2 > 4.0 || r2 === 0) {
+    const base = m * 4;
+    const zx = orbit[base];
+    const zy = orbit[base + 1];
+    const ze = orbit[base + 2];
+    if (ze <= -500000 || (zx === 0 && zy === 0)) {
       prevRm[m] = 0;
-      prevRe[m] = -1000000;
+      prevRe[m] = ZERO_EXP;
       continue;
     }
-    const a = fecNormalize(2.0 * zx, 2.0 * zy, 0);
-    prevAx[m] = a.x;
-    prevAy[m] = a.y;
-    prevAe[m] = a.e;
+    // Invalidate BLA if |Z_m| > 2.0 (orbit escaping)
+    if (ze >= 2 || (ze >= 0 && (zx * zx + zy * zy) * Math.pow(2, 2 * ze) > 4.0)) {
+      prevRm[m] = 0;
+      prevRe[m] = ZERO_EXP;
+      continue;
+    }
+    // A_m = 2 * Z_m (exact FloatExp2: mantissa unchanged, exponent + 1!)
+    prevAx[m] = zx;
+    prevAy[m] = zy;
+    prevAe[m] = ze + 1;
     prevBx[m] = 1.0;
     prevBy[m] = 0.0;
     prevBe[m] = 0;
 
     // r_m = BLA_EPS * |2 * Z_m|
-    const absA = feNormalize(Math.hypot(a.x, a.y), a.e);
+    const absA = feNormalize(Math.hypot(zx, zy), ze + 1);
     const rad = feMul(feFromNumber(BLA_EPS), absA);
     prevRm[m] = rad.m;
     prevRe[m] = rad.e;

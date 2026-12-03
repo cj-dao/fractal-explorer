@@ -177,7 +177,7 @@ uniform sampler2D uStateA;
 uniform highp isampler2D uStateB;
 uniform sampler2D uResult;
 
-uniform sampler2D uOrbitTex;   // RG32F, width 2048: Z_m = (re, im)
+uniform sampler2D uOrbitTex;   // RGBA32F, width 2048: Z_m as FloatExp2 (xm, ym, exp, 0)
 uniform sampler2D uBlaTex;     // RGBA32F, width 2048 (2 texels per node)
 uniform int uRefLen;
 uniform int uUseBLA;
@@ -319,10 +319,11 @@ bool feIsEscaped(FE2 z, out float log2Mag) {
   return false;
 }
 
-vec2 fetchOrbit(int idx) {
+FE2 fetchOrbitFE(int idx) {
   int x = idx & 2047;
   int y = idx >> 11;
-  return texelFetch(uOrbitTex, ivec2(x, y), 0).rg;
+  vec4 t = texelFetch(uOrbitTex, ivec2(x, y), 0);
+  return FE2(t.xy, int(t.z));
 }
 
 void fetchBLA(int nodeIdx, out vec4 t0, out vec4 t1) {
@@ -435,18 +436,19 @@ void main() {
     }
 
     if (!skipped) {
-      vec2 Zm = fetchOrbit(m);
-      // delta_{n+1} = 2 * Z_m * delta_n + delta_n^2 + dc
-      FE2 term1 = feMulVec2(2.0 * Zm, delta);
+      FE2 Zm = fetchOrbitFE(m);
+      // delta_{n+1} = 2 * Z_m * delta_n + delta_n^2 + dc (exact FloatExp2 even for |Z_m| < 2^-126!)
+      FE2 twoZm = FE2(Zm.v, (Zm.e <= -500000) ? Zm.e : (Zm.e + 1));
+      FE2 term1 = feMul(twoZm, delta);
       FE2 term2 = feSquare(delta);
       delta = feAdd(feAdd(term1, term2), dc);
       m += 1;
       iter += 1;
     }
 
-    // Reconstruct full z = Z_m + delta
-    vec2 Znext = fetchOrbit(m);
-    FE2 z = feAdd(feNormalize(Znext, 0), delta);
+    // Reconstruct full z = Z_m + delta in exact FloatExp2
+    FE2 Znext = fetchOrbitFE(m);
+    FE2 z = feAdd(Znext, delta);
 
     float log2Mag;
     if (feIsEscaped(z, log2Mag)) {

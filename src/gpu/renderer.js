@@ -289,14 +289,14 @@ export class FractalRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    // Reference orbit texture (RG32F)
+    // Reference orbit texture (RGBA32F storing FloatExp2 [xm, ym, exp, 0])
     this.orbitTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.orbitTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, new Float32Array(2));
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array([0, 0, -1000000, 0]));
 
     // BLA binary tree texture (RGBA32F)
     this.blaTex = gl.createTexture();
@@ -510,21 +510,21 @@ export class FractalRenderer {
     const gl = this.gl;
     this.orbitData = data;
 
-    // Upload Z_0..Z_refLen into RG32F texture (width 2048)
+    // Upload Z_0..Z_refLen as FloatExp2 quads into RGBA32F texture (width 2048)
     const count = data.refLen + 1;
     const rows = Math.max(1, Math.ceil(count / ORBIT_TEX_W));
-    const paddedOrbit = new Float32Array(ORBIT_TEX_W * rows * 2);
-    paddedOrbit.set(data.orbit.subarray(0, count * 2));
+    const paddedOrbit = new Float32Array(ORBIT_TEX_W * rows * 4);
+    paddedOrbit.set(data.orbit.subarray(0, count * 4));
 
     gl.bindTexture(gl.TEXTURE_2D, this.orbitTex);
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
-      gl.RG32F,
+      gl.RGBA32F,
       ORBIT_TEX_W,
       rows,
       0,
-      gl.RG,
+      gl.RGBA,
       gl.FLOAT,
       paddedOrbit
     );
