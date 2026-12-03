@@ -177,8 +177,8 @@ uniform sampler2D uStateA;
 uniform highp isampler2D uStateB;
 uniform sampler2D uResult;
 
-uniform sampler2D uOrbitTex;   // RGBA32F, width 2048: Z_m as FloatExp2 (xm, ym, exp, 0)
-uniform sampler2D uBlaTex;     // RGBA32F, width 2048 (2 texels per node)
+uniform sampler2D uOrbitTex;   // RGBA32F, width 4096: Z_m as FloatExp2 (xm, ym, exp, 0)
+uniform sampler2D uBlaTex;     // RGBA32F, width 4096 (2 texels per node = 2048 nodes/row)
 uniform int uRefLen;
 uniform int uUseBLA;
 uniform int uBlaMaxLevel;
@@ -320,15 +320,15 @@ bool feIsEscaped(FE2 z, out float log2Mag) {
 }
 
 FE2 fetchOrbitFE(int idx) {
-  int x = idx & 2047;
-  int y = idx >> 11;
+  int x = idx & 4095;
+  int y = idx >> 12;
   vec4 t = texelFetch(uOrbitTex, ivec2(x, y), 0);
   return FE2(t.xy, int(t.z));
 }
 
 void fetchBLA(int nodeIdx, out vec4 t0, out vec4 t1) {
-  int tx = (nodeIdx & 1023) << 1;
-  int ty = nodeIdx >> 10;
+  int tx = (nodeIdx & 2047) << 1;
+  int ty = nodeIdx >> 11;
   t0 = texelFetch(uBlaTex, ivec2(tx, ty), 0);
   t1 = texelFetch(uBlaTex, ivec2(tx + 1, ty), 0);
 }
@@ -563,6 +563,8 @@ uniform float uGradOffset;
 uniform int uColorCurve;    // 0 = Log, 1 = Sqrt, 2 = Linear
 uniform int uWrapMode;      // 0 = Cyclic, 1 = Mirror
 uniform float uRelief;      // 0..1 3D Blinn-Phong slope lighting strength
+uniform float uReliefRadius;// Resolution-independent relief radius & height scale (0.25..8.0)
+uniform float uZoomLog10;   // log10(zoom) for scale-aware relief compensation at deep zooms
 uniform float uLightAngle;  // Light azimuth in radians
 uniform vec3 uInteriorColor;
 
@@ -644,10 +646,13 @@ vec3 sampleGradient(float t) {
   return texture(uGradientTex, vec2(u, 0.5)).rgb;
 }
 
-vec3 applyRelief(vec3 col, float hC, float hR, float hL, float hU, float hD, float invScale) {
-  float gx = (hR - hL) * 4.5 * invScale;
-  float gy = (hU - hD) * 4.5 * invScale;
-  vec3 normal = normalize(vec3(-gx, -gy, 1.0));
+// Resolution-independent + zoom-compensated 3D Blinn-Phong relief lighting.
+// (gx, gy) are normalized screen-space derivatives (d(h)/d(vp_coord) * 2/900).
+vec3 applyReliefGrad(vec3 col, float gx, float gy) {
+  // Compensate for log(1 + nu) slope compression at high zoom depths
+  float zoomComp = 1.0 + 0.35 * max(0.0, uZoomLog10);
+  float gain = 4.2 * uReliefRadius * zoomComp;
+  vec3 normal = normalize(vec3(-gx * gain, -gy * gain, 1.0));
 
   vec3 lightDir = normalize(vec3(cos(uLightAngle) * 0.72, sin(uLightAngle) * 0.72, 0.7));
   vec3 viewDir = vec3(0.0, 0.0, 1.0);
@@ -661,6 +666,29 @@ vec3 applyRelief(vec3 col, float hC, float hR, float hL, float hU, float hD, flo
   return mix(col, lit, uRelief);
 }
 
+// Compute one-sided-safe central difference when one neighbor hits interior (< 0)
+float safeDiff(float hC, float hPos, bool validPos, float hNeg, bool validNeg) {
+  if (validPos && validNeg) return hPos - hNeg;
+  if (validPos) return 2.0 * (hPos - hC);
+  if (validNeg) return 2.0 * (hC - hNeg);
+  return 0.0;
+}
+
+float atlasHeight(int x, int y, out bool valid) {
+  int st;
+  vec4 r = fetchAtlasResult(x, y, st);
+  valid = (st >= 2 && r.x >= 0.0);
+  return valid ? log(1.0 + r.x) : 0.0;
+}
+
+float aaLayerHeight(int x, int y, int layer, out bool valid) {
+  int cx = clamp(x, 0, uScreenSize.x - 1);
+  int cy = clamp(y, 0, uScreenSize.y - 1);
+  float s = texelFetch(uAaSamplesTex, ivec3(cx, cy, layer), 0).r;
+  valid = (s >= 0.0);
+  return valid ? log(1.0 + s) : 0.0;
+}
+
 vec3 shadeSmooth(float smoothIter, int stride, ivec2 baseCoord) {
   if (smoothIter < 0.0) {
     return uInteriorColor;
@@ -668,19 +696,39 @@ vec3 shadeSmooth(float smoothIter, int stride, ivec2 baseCoord) {
   vec3 col = sampleGradient(mapIter(smoothIter));
 
   if (uRelief > 0.001) {
-    int stR, stL, stU, stD;
-    vec4 rR = fetchAtlasResult(baseCoord.x + stride, baseCoord.y, stR);
-    vec4 rL = fetchAtlasResult(baseCoord.x - stride, baseCoord.y, stL);
-    vec4 rU = fetchAtlasResult(baseCoord.x, baseCoord.y + stride, stU);
-    vec4 rD = fetchAtlasResult(baseCoord.x, baseCoord.y - stride, stD);
+    // Physical viewport-normalized sampling step (independent of resolution scale!)
+    float vpScale = float(uScreenSize.y) / 900.0;
+    int desiredStep = max(1, int(round(uReliefRadius * vpScale)));
+    int step = max(stride, ((desiredStep + stride - 1) / stride) * stride);
+    float normCard = vpScale / float(step);
 
     float hC = log(1.0 + smoothIter);
-    float hR = (stR >= 2 && rR.x >= 0.0) ? log(1.0 + rR.x) : hC;
-    float hL = (stL >= 2 && rL.x >= 0.0) ? log(1.0 + rL.x) : hC;
-    float hU = (stU >= 2 && rU.x >= 0.0) ? log(1.0 + rU.x) : hC;
-    float hD = (stD >= 2 && rD.x >= 0.0) ? log(1.0 + rD.x) : hC;
+    bool vR, vL, vU, vD;
+    float hR = atlasHeight(baseCoord.x + step, baseCoord.y, vR);
+    float hL = atlasHeight(baseCoord.x - step, baseCoord.y, vL);
+    float hU = atlasHeight(baseCoord.x, baseCoord.y + step, vU);
+    float hD = atlasHeight(baseCoord.x, baseCoord.y - step, vD);
 
-    col = applyRelief(col, hC, hR, hL, hU, hD, 1.0 / float(stride));
+    float gx = safeDiff(hC, hR, vR, hL, vL) * normCard;
+    float gy = safeDiff(hC, hU, vU, hD, vD) * normCard;
+
+    // 8-tap isotropic circular stencil when step > stride for silky ghost-free wide bevels
+    if (step >= stride * 2) {
+      int diag = max(stride, ((int(round(float(step) * 0.7071)) + stride - 1) / stride) * stride);
+      float normDiag = vpScale / float(diag);
+      bool vUR, vUL, vDR, vDL;
+      float hUR = atlasHeight(baseCoord.x + diag, baseCoord.y + diag, vUR);
+      float hUL = atlasHeight(baseCoord.x - diag, baseCoord.y + diag, vUL);
+      float hDR = atlasHeight(baseCoord.x + diag, baseCoord.y - diag, vDR);
+      float hDL = atlasHeight(baseCoord.x - diag, baseCoord.y - diag, vDL);
+
+      float dGx = 0.5 * (safeDiff(hC, hUR, vUR, hUL, vUL) + safeDiff(hC, hDR, vDR, hDL, vDL)) * normDiag;
+      float dGy = 0.5 * (safeDiff(hC, hUR, vUR, hDR, vDR) + safeDiff(hC, hUL, vUL, hDL, vDL)) * normDiag;
+      gx = 0.5 * (gx + dGx);
+      gy = 0.5 * (gy + dGy);
+    }
+
+    col = applyReliefGrad(col, gx, gy);
   }
   return col;
 }
@@ -692,20 +740,36 @@ vec3 shadeSampleLayer(float smoothIter, int px, int py, int layer) {
   vec3 col = sampleGradient(mapIter(smoothIter));
 
   if (uRelief > 0.001) {
-    int maxX = uScreenSize.x - 1;
-    int maxY = uScreenSize.y - 1;
-    float sR = texelFetch(uAaSamplesTex, ivec3(min(px + 1, maxX), py, layer), 0).r;
-    float sL = texelFetch(uAaSamplesTex, ivec3(max(px - 1, 0), py, layer), 0).r;
-    float sU = texelFetch(uAaSamplesTex, ivec3(px, min(py + 1, maxY), layer), 0).r;
-    float sD = texelFetch(uAaSamplesTex, ivec3(px, max(py - 1, 0), layer), 0).r;
+    float vpScale = float(uScreenSize.y) / 900.0;
+    int step = max(1, int(round(uReliefRadius * vpScale)));
+    float normCard = vpScale / float(step);
 
     float hC = log(1.0 + smoothIter);
-    float hR = (sR >= 0.0) ? log(1.0 + sR) : hC;
-    float hL = (sL >= 0.0) ? log(1.0 + sL) : hC;
-    float hU = (sU >= 0.0) ? log(1.0 + sU) : hC;
-    float hD = (sD >= 0.0) ? log(1.0 + sD) : hC;
+    bool vR, vL, vU, vD;
+    float hR = aaLayerHeight(px + step, py, layer, vR);
+    float hL = aaLayerHeight(px - step, py, layer, vL);
+    float hU = aaLayerHeight(px, py + step, layer, vU);
+    float hD = aaLayerHeight(px, py - step, layer, vD);
 
-    col = applyRelief(col, hC, hR, hL, hU, hD, 1.0);
+    float gx = safeDiff(hC, hR, vR, hL, vL) * normCard;
+    float gy = safeDiff(hC, hU, vU, hD, vD) * normCard;
+
+    if (step >= 2) {
+      int diag = max(1, int(round(float(step) * 0.7071)));
+      float normDiag = vpScale / float(diag);
+      bool vUR, vUL, vDR, vDL;
+      float hUR = aaLayerHeight(px + diag, py + diag, layer, vUR);
+      float hUL = aaLayerHeight(px - diag, py + diag, layer, vUL);
+      float hDR = aaLayerHeight(px + diag, py - diag, layer, vDR);
+      float hDL = aaLayerHeight(px - diag, py - diag, layer, vDL);
+
+      float dGx = 0.5 * (safeDiff(hC, hUR, vUR, hUL, vUL) + safeDiff(hC, hDR, vDR, hDL, vDL)) * normDiag;
+      float dGy = 0.5 * (safeDiff(hC, hUR, vUR, hDR, vDR) + safeDiff(hC, hUL, vUL, hDL, vDL)) * normDiag;
+      gx = 0.5 * (gx + dGx);
+      gy = 0.5 * (gy + dGy);
+    }
+
+    col = applyReliefGrad(col, gx, gy);
   }
   return col;
 }

@@ -267,6 +267,15 @@ class FractalExplorerApp {
       this.renderer.display();
     });
 
+    const reliefRadEl = document.getElementById('ctrl-relief-radius');
+    const reliefRadVal = document.getElementById('val-relief-radius');
+    reliefRadEl.addEventListener('input', () => {
+      const val = Math.pow(10, parseFloat(reliefRadEl.value));
+      reliefRadVal.textContent = `${val.toFixed(2)}×`;
+      this.renderer.setShaderParams({ reliefRadius: val });
+      this.renderer.display();
+    });
+
     const lightAngleEl = document.getElementById('ctrl-light-angle');
     const lightAngleVal = document.getElementById('val-light-angle');
     lightAngleEl.addEventListener('input', () => {
@@ -288,7 +297,8 @@ class FractalExplorerApp {
     this.autoIterEl = document.getElementById('ctrl-auto-iter');
 
     const applyMaxIter = (val) => {
-      const clamped = Math.max(50, Math.min(MAX_ITER_LIMIT, Math.round(val)));
+      const limit = Math.min(MAX_ITER_LIMIT, this.renderer.maxRefLen || MAX_ITER_LIMIT);
+      const clamped = Math.max(50, Math.min(limit, Math.round(val)));
       this.settings.maxIter = clamped;
       this.settings.autoIter = false;
       this.autoIterEl.checked = false;

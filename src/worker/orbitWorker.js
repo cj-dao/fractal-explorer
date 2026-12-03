@@ -232,9 +232,9 @@ async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, maxR
   const shiftPm1 = BigInt(P - 1);
 
   // If we found an exact periodic nucleus of period p, Z_p ~ 0, so rebasing at m = p
-  // is exact and we only need p iterations! Otherwise cap at GPU-safe maxRefLen
-  // (Zhuoran rebasing handles all remaining iterations up to maxIter cleanly).
-  const safeCap = Math.max(1024, maxRefLen || 4000000);
+  // is exact and we only need p iterations! Otherwise compute the full maxIter up to GPU maxRefLen
+  // so non-periodic orbits never hit a premature O(1) rebase wall mid-orbit.
+  const safeCap = Math.max(1024, maxRefLen || 10000000);
   const targetLen = Math.min(knownPeriod > 0 ? Math.min(maxIter, knownPeriod) : maxIter, safeCap);
 
   // +1 so Z[refLen] is always valid for rebasing check at m == refLen
@@ -319,15 +319,15 @@ async function buildBLATree(orbit, refLen, dcMaxFE, jobId) {
   }
 
   // Level 0 (temporary, skip = 1): A_m = 2*Z_m, B_m = 1, r_m = eps * |2*Z_m|
-  // Use Structure-of-Arrays for compact memory and blazing speed.
+  // Use Float32Array for normalized mantissas to halve peak RAM at multi-million iteration depths.
   let prevLen = refLen;
-  let prevAx = new Float64Array(prevLen);
-  let prevAy = new Float64Array(prevLen);
+  let prevAx = new Float32Array(prevLen);
+  let prevAy = new Float32Array(prevLen);
   let prevAe = new Int32Array(prevLen);
-  let prevBx = new Float64Array(prevLen);
-  let prevBy = new Float64Array(prevLen);
+  let prevBx = new Float32Array(prevLen);
+  let prevBy = new Float32Array(prevLen);
   let prevBe = new Int32Array(prevLen);
-  let prevRm = new Float64Array(prevLen);
+  let prevRm = new Float32Array(prevLen);
   let prevRe = new Int32Array(prevLen);
 
   // m = 0 is ALWAYS invalid (Z_0 = 0 => never skip past critical point 0)
@@ -377,13 +377,13 @@ async function buildBLATree(orbit, refLen, dcMaxFE, jobId) {
     const curLen = prevLen >> 1;
     if (curLen <= 0) break;
 
-    const curAx = new Float64Array(curLen);
-    const curAy = new Float64Array(curLen);
+    const curAx = new Float32Array(curLen);
+    const curAy = new Float32Array(curLen);
     const curAe = new Int32Array(curLen);
-    const curBx = new Float64Array(curLen);
-    const curBy = new Float64Array(curLen);
+    const curBx = new Float32Array(curLen);
+    const curBy = new Float32Array(curLen);
     const curBe = new Int32Array(curLen);
-    const curRm = new Float64Array(curLen);
+    const curRm = new Float32Array(curLen);
     const curRe = new Int32Array(curLen);
 
     const packed = new Float32Array(curLen * 8);

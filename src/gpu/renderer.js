@@ -18,11 +18,11 @@ import {
   UNPACK_AA_LAYER_FS,
 } from './shaders.js';
 
-import { feToNumber, feDiv, feNormalize } from '../math/floatexp.js';
+import { feToNumber, feDiv, feNormalize, feLog10, feFromNumber } from '../math/floatexp.js';
 import { bfRescale, bfToFloatExp } from '../math/bigfixed.js';
 
-const ORBIT_TEX_W = 2048;
-const BLA_TEX_W = 2048; // 1024 BLA nodes per row (2 RGBA32F texels per node)
+const ORBIT_TEX_W = 4096;
+const BLA_TEX_W = 4096; // 2048 BLA nodes per row (2 RGBA32F texels per node)
 
 // Construct exact 8x8 Bayer ordered tile list grouped into 4 progressive density tiers
 function buildBayerTiers() {
@@ -146,10 +146,11 @@ export class FractalRenderer {
       throw new Error('WebGL2 EXT_color_buffer_float extension is not supported on this GPU.');
     }
     this.hasFloatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
-    // Safe upper bound on reference orbit / BLA table length based on hardware MAX_TEXTURE_SIZE
-    // (uBlaTex holds 1024 BLA nodes/row; cap at 4,000,000 pts to keep VRAM & CPU prep reasonable)
+    // Safe upper bound on reference orbit / BLA table length based on hardware MAX_TEXTURE_SIZE.
+    // With BLA_TEX_W = 4096 (2048 BLA nodes/row), even 4096-max GPUs support ~8.38M points,
+    // and desktop 16384-max GPUs easily cover the full 10,000,000 iteration cap without premature rebasing!
     this.maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
-    this.maxRefLen = Math.min(4000000, this.maxTexSize * 1024 - 1024);
+    this.maxRefLen = Math.min(10000000, this.maxTexSize * 2048 - 2048);
 
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -216,6 +217,7 @@ export class FractalRenderer {
       colorCurve: 0, // 0=Log, 1=Sqrt, 2=Linear
       wrapMode: 0,   // 0=Cyclic, 1=Mirror
       relief: 0.25,
+      reliefRadius: 1.25,
       lightAngle: 0.75,
       interiorColor: [0.02, 0.02, 0.035],
     };
@@ -265,7 +267,7 @@ export class FractalRenderer {
       'uScreenSize', 'uTileSize', 'uCanvasSize',
       'uHasCache', 'uCacheOffset', 'uCacheScale',
       'uAaSampleCount', 'uGradScale', 'uGradOffset', 'uColorCurve', 'uWrapMode',
-      'uRelief', 'uLightAngle', 'uInteriorColor',
+      'uRelief', 'uReliefRadius', 'uZoomLog10', 'uLightAngle', 'uInteriorColor',
     ]);
 
     this.progCacheBlit = createProgram(gl, FULLSCREEN_VS, CACHE_BLIT_FS);
@@ -533,9 +535,9 @@ export class FractalRenderer {
       paddedOrbit
     );
 
-    // Upload BLA tree into RGBA32F texture (width 2048 = 1024 nodes/row)
+    // Upload BLA tree into RGBA32F texture (width 4096 = 2048 nodes/row)
     const nodeCount = Math.max(1, data.blaNodeCount);
-    const blaRows = Math.max(1, Math.ceil(nodeCount / 1024));
+    const blaRows = Math.max(1, Math.ceil(nodeCount / 2048));
     const paddedBla = new Float32Array(BLA_TEX_W * blaRows * 4);
     paddedBla.set(data.blaData.subarray(0, Math.min(data.blaData.length, paddedBla.length)));
 
@@ -1241,7 +1243,10 @@ export class FractalRenderer {
     gl.uniform1f(this.uDisplay.uGradOffset, p.gradOffset);
     gl.uniform1i(this.uDisplay.uColorCurve, p.colorCurve);
     gl.uniform1i(this.uDisplay.uWrapMode, p.wrapMode);
+    const zoomLog10 = vp ? Math.max(0, feLog10(feDiv(feFromNumber(3.0), vp.scaleFE))) : 0;
     gl.uniform1f(this.uDisplay.uRelief, p.relief);
+    gl.uniform1f(this.uDisplay.uReliefRadius, p.reliefRadius);
+    gl.uniform1f(this.uDisplay.uZoomLog10, Number.isFinite(zoomLog10) ? zoomLog10 : 0);
     gl.uniform1f(this.uDisplay.uLightAngle, p.lightAngle);
     gl.uniform3f(
       this.uDisplay.uInteriorColor,
