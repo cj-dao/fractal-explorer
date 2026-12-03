@@ -511,7 +511,7 @@ class FractalExplorerApp {
       this.renderer.captureVisualCache(this.viewport);
       // Pause compute while actively dragging so pan stays locked at 60fps
       this._cancelWorker();
-      this.renderer.isRendering = false;
+      this.renderer.pauseRender();
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
@@ -610,7 +610,7 @@ class FractalExplorerApp {
           this.renderer.captureVisualCache(this.viewport);
           this.isGestureActive = true;
           this._cancelWorker();
-          this.renderer.isRendering = false;
+          this.renderer.pauseRender();
         }
         // Smooth multiplicative zoom factor
         const delta = Math.max(-180, Math.min(180, e.deltaY));
@@ -924,7 +924,7 @@ class FractalExplorerApp {
     const halfDiagFactor = 0.5 * Math.hypot(aspect, 1.0);
     const boxRadiusFE = feScale(this.viewport.scaleFE, halfDiagFactor);
 
-    this.renderer.isRendering = false;
+    this.renderer.pauseRender();
     this.renderer.drawCachedPreview(this.viewport);
     this._updateHUD('CPU Orbit…');
 
@@ -947,7 +947,7 @@ class FractalExplorerApp {
     if (msg.type === 'progress') {
       const pct = Math.round((msg.done / Math.max(1, msg.total)) * 100);
       this._updateHUD(`Orbit ${pct}%`);
-      this.hudProgressFill.style.width = `${Math.min(30, Math.round(pct * 0.3))}%`;
+      this.hudProgressFill.style.width = `${Math.min(15, Math.round(pct * 0.15))}%`;
       return;
     }
 
@@ -982,9 +982,6 @@ class FractalExplorerApp {
     if (this.settings.cycleGrad) {
       const next = (this.renderer.shaderParams.gradOffset + dt * 0.08) % 1.0;
       this.renderer.shaderParams.gradOffset = next;
-      if (this.renderer.aaSamplesCompleted > 0) {
-        this.renderer.aaSamplesCompleted = 0;
-      }
       this.gradOffsetEl.value = next.toFixed(3);
       this.gradOffsetVal.textContent = next.toFixed(2);
       needDisplay = true;
@@ -1011,18 +1008,26 @@ class FractalExplorerApp {
       this.hudPass.textContent = overridePassLabel;
       this.hudBadge.textContent = 'CPU Orbit';
       this.hudBadge.className = 'badge badge-cpu';
+      if (overridePassLabel === 'CPU Orbit…') {
+        this.hudProgressFill.style.width = '2%';
+      }
       return;
     }
 
     const st = this.renderer.stats;
+    // Map perturbation GPU progress into 15..100% so CPU Orbit (0..15%) -> GPU is strictly monotonic
+    const displayPct =
+      this.lastRenderMode === 'perturbation' && st.progressPct < 100
+        ? Math.min(99, Math.round(15 + st.progressPct * 0.85))
+        : st.progressPct;
     if (this.isGestureActive) {
       this.hudPass.textContent = 'Cached 60fps';
     } else {
       this.hudPass.textContent = this.renderer.isRendering
-        ? `${st.tierLabel} · ${st.progressPct}%`
+        ? `${st.tierLabel} · ${displayPct}%`
         : `${st.tierLabel} ✓`;
     }
-    this.hudProgressFill.style.width = `${this.isGestureActive ? 100 : st.progressPct}%`;
+    this.hudProgressFill.style.width = `${this.isGestureActive ? 100 : displayPct}%`;
 
     if (this.lastRenderMode === 'perturbation') {
       const blaTag = this.settings.useBLA ? ' + BLA' : '';

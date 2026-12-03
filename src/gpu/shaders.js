@@ -545,7 +545,7 @@ uniform sampler2D uResultTex;       // Current Bayer atlas results
 uniform highp isampler2D uStateBTex;// Current Bayer atlas status
 uniform sampler2D uGradientTex;     // 512x1 RGBA8 custom gradient lookup
 uniform sampler2D uCacheTex;        // Previous rendered RGB snapshot for smooth pan/zoom backdrop
-uniform sampler2D uAaAccumTex;      // Accumulated SSAA RGB (when uUseAA == 1)
+uniform highp sampler2DArray uAaSamplesTex; // Raw R32F smoothIter per completed SSAA subpixel sample
 
 uniform ivec2 uScreenSize;
 uniform ivec2 uTileSize;
@@ -555,7 +555,7 @@ uniform int uHasCache;
 uniform vec2 uCacheOffset;  // UV offset: cacheUV = screenUV * uCacheScale + uCacheOffset
 uniform float uCacheScale;
 
-uniform int uUseAA;         // 1 when displaying finalized/progressive SSAA accumulation
+uniform int uAaSampleCount; // Number of completed SSAA layers stored in uAaSamplesTex (0..16)
 uniform float uGradScale;
 uniform float uGradOffset;
 uniform int uColorCurve;    // 0 = Log, 1 = Sqrt, 2 = Linear
@@ -563,8 +563,6 @@ uniform int uWrapMode;      // 0 = Cyclic, 1 = Mirror
 uniform float uRelief;      // 0..1 3D Blinn-Phong slope lighting strength
 uniform float uLightAngle;  // Light azimuth in radians
 uniform vec3 uInteriorColor;
-uniform int uShadeToAA;     // 1 when shading current atlas pass into AA accumulator
-uniform int uResetAA;       // 1 on sample 0 of AA accumulation (don't add previous)
 
 out vec4 fragColor;
 
@@ -644,12 +642,28 @@ vec3 sampleGradient(float t) {
   return texture(uGradientTex, vec2(u, 0.5)).rgb;
 }
 
+vec3 applyRelief(vec3 col, float hC, float hR, float hL, float hU, float hD, float invScale) {
+  float gx = (hR - hL) * 4.5 * invScale;
+  float gy = (hU - hD) * 4.5 * invScale;
+  vec3 normal = normalize(vec3(-gx, -gy, 1.0));
+
+  vec3 lightDir = normalize(vec3(cos(uLightAngle) * 0.72, sin(uLightAngle) * 0.72, 0.7));
+  vec3 viewDir = vec3(0.0, 0.0, 1.0);
+  vec3 halfDir = normalize(lightDir + viewDir);
+
+  float diff = clamp(dot(normal, lightDir), 0.0, 1.0);
+  float spec = pow(clamp(dot(normal, halfDir), 0.0, 1.0), 28.0);
+  float ambient = 0.28;
+
+  vec3 lit = col * (ambient + 0.88 * diff) + vec3(0.45) * spec;
+  return mix(col, lit, uRelief);
+}
+
 vec3 shadeSmooth(float smoothIter, int stride, ivec2 baseCoord) {
   if (smoothIter < 0.0) {
     return uInteriorColor;
   }
-  float t = mapIter(smoothIter);
-  vec3 col = sampleGradient(t);
+  vec3 col = sampleGradient(mapIter(smoothIter));
 
   if (uRelief > 0.001) {
     int stR, stL, stU, stD;
@@ -664,38 +678,53 @@ vec3 shadeSmooth(float smoothIter, int stride, ivec2 baseCoord) {
     float hU = (stU >= 2 && rU.x >= 0.0) ? log(1.0 + rU.x) : hC;
     float hD = (stD >= 2 && rD.x >= 0.0) ? log(1.0 + rD.x) : hC;
 
-    float invScale = 1.0 / float(stride);
-    float gx = (hR - hL) * 4.5 * invScale;
-    float gy = (hU - hD) * 4.5 * invScale;
-    vec3 normal = normalize(vec3(-gx, -gy, 1.0));
+    col = applyRelief(col, hC, hR, hL, hU, hD, 1.0 / float(stride));
+  }
+  return col;
+}
 
-    vec3 lightDir = normalize(vec3(cos(uLightAngle) * 0.72, sin(uLightAngle) * 0.72, 0.7));
-    vec3 viewDir = vec3(0.0, 0.0, 1.0);
-    vec3 halfDir = normalize(lightDir + viewDir);
+vec3 shadeSampleLayer(float smoothIter, int px, int py, int layer) {
+  if (smoothIter < 0.0) {
+    return uInteriorColor;
+  }
+  vec3 col = sampleGradient(mapIter(smoothIter));
 
-    float diff = clamp(dot(normal, lightDir), 0.0, 1.0);
-    float spec = pow(clamp(dot(normal, halfDir), 0.0, 1.0), 28.0);
-    float ambient = 0.28;
+  if (uRelief > 0.001) {
+    int maxX = uScreenSize.x - 1;
+    int maxY = uScreenSize.y - 1;
+    float sR = texelFetch(uAaSamplesTex, ivec3(min(px + 1, maxX), py, layer), 0).r;
+    float sL = texelFetch(uAaSamplesTex, ivec3(max(px - 1, 0), py, layer), 0).r;
+    float sU = texelFetch(uAaSamplesTex, ivec3(px, min(py + 1, maxY), layer), 0).r;
+    float sD = texelFetch(uAaSamplesTex, ivec3(px, max(py - 1, 0), layer), 0).r;
 
-    vec3 lit = col * (ambient + 0.88 * diff) + vec3(0.45) * spec;
-    col = mix(col, lit, uRelief);
+    float hC = log(1.0 + smoothIter);
+    float hR = (sR >= 0.0) ? log(1.0 + sR) : hC;
+    float hL = (sL >= 0.0) ? log(1.0 + sL) : hC;
+    float hU = (sU >= 0.0) ? log(1.0 + sU) : hC;
+    float hD = (sD >= 0.0) ? log(1.0 + sD) : hC;
+
+    col = applyRelief(col, hC, hR, hL, hU, hD, 1.0);
   }
   return col;
 }
 
 void main() {
   vec2 screenUV = gl_FragCoord.xy / uCanvasSize;
+  int px = clamp(int(floor(screenUV.x * float(uScreenSize.x))), 0, uScreenSize.x - 1);
+  int py = clamp(int(floor(screenUV.y * float(uScreenSize.y))), 0, uScreenSize.y - 1);
 
-  if (uUseAA != 0 && uShadeToAA == 0) {
-    vec4 acc = texture(uAaAccumTex, screenUV);
-    if (acc.a > 0.5) {
-      fragColor = vec4(acc.rgb / acc.a, 1.0);
-      return;
+  // Live real-time SSAA shading from raw R32F subpixel sample layers!
+  // Preserves full anti-aliasing instantaneously across all shader, gradient, and lighting edits.
+  if (uAaSampleCount > 0) {
+    vec3 sumCol = vec3(0.0);
+    for (int s = 0; s < 16; s++) {
+      if (s >= uAaSampleCount) break;
+      float si = texelFetch(uAaSamplesTex, ivec3(px, py, s), 0).r;
+      sumCol += shadeSampleLayer(si, px, py, s);
     }
+    fragColor = vec4(sumCol / float(uAaSampleCount), 1.0);
+    return;
   }
-
-  int px = int(floor(screenUV.x * float(uScreenSize.x)));
-  int py = int(floor(screenUV.y * float(uScreenSize.y)));
 
   float smoothIter;
   int stride;
@@ -704,17 +733,12 @@ void main() {
 
   if (resolved) {
     vec3 col = shadeSmooth(smoothIter, stride, baseCoord);
-    if (uShadeToAA != 0) {
-      vec4 prev = (uResetAA != 0) ? vec4(0.0) : texelFetch(uAaAccumTex, ivec2(gl_FragCoord.xy), 0);
-      fragColor = prev + vec4(col, 1.0);
-    } else {
-      fragColor = vec4(col, 1.0);
-    }
+    fragColor = vec4(col, 1.0);
     return;
   }
 
   // Pixel still computing in coarsest pass: seamlessly show reprojected viewport cache!
-  if (uHasCache != 0 && uShadeToAA == 0) {
+  if (uHasCache != 0) {
     vec2 cacheUV = screenUV * uCacheScale + uCacheOffset;
     if (cacheUV.x >= 0.0 && cacheUV.x <= 1.0 && cacheUV.y >= 0.0 && cacheUV.y <= 1.0) {
       fragColor = vec4(texture(uCacheTex, cacheUV).rgb, 1.0);
@@ -723,12 +747,7 @@ void main() {
   }
 
   vec3 fallback = uInteriorColor * 0.85 + vec3(0.02, 0.025, 0.04);
-  if (uShadeToAA != 0) {
-    vec4 prev = (uResetAA != 0) ? vec4(0.0) : texelFetch(uAaAccumTex, ivec2(gl_FragCoord.xy), 0);
-    fragColor = prev + vec4(fallback, 1.0);
-  } else {
-    fragColor = vec4(fallback, 1.0);
-  }
+  fragColor = vec4(fallback, 1.0);
 }
 `;
 
@@ -774,6 +793,35 @@ void main() {
     discard;
   }
   fragColor = vec4(1.0);
+}
+`;
+
+// ============================================================================
+// Unpack Completed Bayer Atlas Sample -> Dense R32F Layer in SSAA Texture Array
+// Preserves raw smoothIter per subpixel sample so shader edits stay anti-aliased at 60fps.
+// ============================================================================
+export const UNPACK_AA_LAYER_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uResultTex;
+uniform highp isampler2D uStateBTex;
+uniform ivec2 uScreenSize;
+uniform ivec2 uTileSize;
+
+out float outSmoothIter;
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int cx = clamp(p.x, 0, uScreenSize.x - 1);
+  int cy = clamp(p.y, 0, uScreenSize.y - 1);
+  int ox = cx & 7;
+  int oy = cy & 7;
+  int tx = cx >> 3;
+  int ty = cy >> 3;
+  ivec2 ac = ivec2(ox * uTileSize.x + tx, oy * uTileSize.y + ty);
+  int st = texelFetch(uStateBTex, ac, 0).w;
+  outSmoothIter = (st >= 2) ? texelFetch(uResultTex, ac, 0).x : -1.0;
 }
 `;
 

@@ -15,6 +15,7 @@ import {
   DISPLAY_FS,
   CACHE_BLIT_FS,
   ACTIVE_CHECK_FS,
+  UNPACK_AA_LAYER_FS,
 } from './shaders.js';
 
 import { feToNumber, feDiv, feNormalize } from '../math/floatexp.js';
@@ -161,12 +162,15 @@ export class FractalRenderer {
     this.atlasH = 0;
     this.buffers = null; // [buf0, buf1] for compute ping-pong
     this.prevBuffers = null; // Snapshot of atlas for pan pixel-reuse
-    this.cacheTex = null;
-    this.cacheFbo = null;
+    this.cacheTargets = null; // Double-buffered [cache0, cache1] to prevent WebGL2 feedback loops
+    this.cacheReadIdx = 0;
     this.cacheW = 0;
     this.cacheH = 0;
-    this.aaBuffers = null; // [aa0, aa1] for progressive SSAA RGB accumulation
-    this.aaReadIdx = 0;
+    this.aaSamplesTex = null; // R32F TEXTURE_2D_ARRAY storing raw smoothIter per SSAA sample
+    this.aaLayerFbo = null;
+    this.aaAllocatedLayers = 0;
+    this.aaAllocatedW = 0;
+    this.aaAllocatedH = 0;
     this.aaSamplesCompleted = 0;
 
     // Occlusion query for asynchronous zero-stall tier completion detection
@@ -175,12 +179,19 @@ export class FractalRenderer {
     this.queryTier = -1;
     this.queryGen = -1;
 
+    // Non-blocking GPU fence sync for adaptive ~10ms frame pacing (zero UI/navigation lag!)
+    this.frameFence = null;
+    this.fenceSubmitTime = 0;
+    this.gpuWorkBudget = 1536;
+    this.lastGpuFrameMs = 8;
+
     // Render state
     this.renderGen = 0;
     this.mode = 'direct'; // 'direct' | 'perturbation'
     this.viewport = null; // { centerRe, centerIm, scaleFE, precision }
     this.atlasViewport = null; // Viewport corresponding to current buffers[0]
-    this.cacheViewport = null; // Viewport corresponding to visual cacheTex
+    this.cacheViewport = null; // Viewport corresponding to visual cacheTargets[cacheReadIdx]
+    this.hasRenderedAnyFrame = false;
     this.orbitData = null; // Perturbation reference orbit + BLA metadata
 
     // Progressive tier scheduler state
@@ -246,12 +257,11 @@ export class FractalRenderer {
 
     this.progDisplay = createProgram(gl, FULLSCREEN_VS, DISPLAY_FS);
     this.uDisplay = getUniforms(gl, this.progDisplay, [
-      'uResultTex', 'uStateBTex', 'uGradientTex', 'uCacheTex', 'uAaAccumTex',
+      'uResultTex', 'uStateBTex', 'uGradientTex', 'uCacheTex', 'uAaSamplesTex',
       'uScreenSize', 'uTileSize', 'uCanvasSize',
       'uHasCache', 'uCacheOffset', 'uCacheScale',
-      'uUseAA', 'uGradScale', 'uGradOffset', 'uColorCurve', 'uWrapMode',
+      'uAaSampleCount', 'uGradScale', 'uGradOffset', 'uColorCurve', 'uWrapMode',
       'uRelief', 'uLightAngle', 'uInteriorColor',
-      'uShadeToAA', 'uResetAA',
     ]);
 
     this.progCacheBlit = createProgram(gl, FULLSCREEN_VS, CACHE_BLIT_FS);
@@ -261,6 +271,11 @@ export class FractalRenderer {
 
     this.progActiveCheck = createProgram(gl, FULLSCREEN_VS, ACTIVE_CHECK_FS);
     this.uActiveCheck = getUniforms(gl, this.progActiveCheck, ['uStateBTex']);
+
+    this.progUnpackAA = createProgram(gl, FULLSCREEN_VS, UNPACK_AA_LAYER_FS);
+    this.uUnpackAA = getUniforms(gl, this.progUnpackAA, [
+      'uResultTex', 'uStateBTex', 'uScreenSize', 'uTileSize',
+    ]);
   }
 
   _initStaticTextures() {
@@ -291,6 +306,45 @@ export class FractalRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 2, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array(8));
+
+    // Tiny dummy 1x1x1 R32F 2D array texture so TEXTURE4 always has a valid sampler2DArray bound
+    this.dummyAaArrayTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.dummyAaArrayTex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R32F, 1, 1, 1);
+  }
+
+  _ensureAaSamplesArray(layers) {
+    const gl = this.gl;
+    if (
+      this.aaSamplesTex &&
+      this.aaAllocatedLayers === layers &&
+      this.aaAllocatedW === this.screenW &&
+      this.aaAllocatedH === this.screenH
+    ) {
+      return;
+    }
+    if (this.aaSamplesTex) {
+      gl.deleteTexture(this.aaSamplesTex);
+      this.aaSamplesTex = null;
+    }
+    if (!this.aaLayerFbo) {
+      this.aaLayerFbo = gl.createFramebuffer();
+    }
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R32F, this.screenW, this.screenH, layers);
+    this.aaSamplesTex = tex;
+    this.aaAllocatedLayers = layers;
+    this.aaAllocatedW = this.screenW;
+    this.aaAllocatedH = this.screenH;
   }
 
   _createComputeTarget(w, h) {
@@ -393,9 +447,10 @@ export class FractalRenderer {
     if (this.prevBuffers) {
       this._destroyComputeTarget(this.prevBuffers);
     }
-    if (this.aaBuffers) {
-      this._destroyColorTarget(this.aaBuffers[0]);
-      this._destroyColorTarget(this.aaBuffers[1]);
+    if (this.aaSamplesTex) {
+      this.gl.deleteTexture(this.aaSamplesTex);
+      this.aaSamplesTex = null;
+      this.aaAllocatedLayers = 0;
     }
 
     this.buffers = [
@@ -403,10 +458,6 @@ export class FractalRenderer {
       this._createComputeTarget(this.atlasW, this.atlasH),
     ];
     this.prevBuffers = this._createComputeTarget(this.atlasW, this.atlasH);
-    this.aaBuffers = [
-      this._createColorTarget(this.screenW, this.screenH, true),
-      this._createColorTarget(this.screenW, this.screenH, true),
-    ];
 
     this._clearComputeTarget(this.buffers[0]);
     this._clearComputeTarget(this.buffers[1]);
@@ -448,11 +499,8 @@ export class FractalRenderer {
 
   setShaderParams(params) {
     Object.assign(this.shaderParams, params);
-    // If SSAA was completed and shader params changed, immediately display live 1x1 atlas
-    // so gradient editing & 3D relief tweaks stay silky 60fps!
-    if (this.aaSamplesCompleted > 0) {
-      this.aaSamplesCompleted = 0;
-    }
+    // Raw R32F SSAA sample layers stay intact in aaSamplesTex, so shader/gradient/lighting
+    // edits re-shade all completed anti-aliasing samples live at 60fps without re-rendering!
   }
 
   /**
@@ -502,32 +550,46 @@ export class FractalRenderer {
   }
 
   /**
-   * Snapshot the currently rendered image into cacheTex so subsequent pans & zooms
-   * have an instant, smooth 60fps visual backdrop with zero blank frames.
+   * Snapshot the currently rendered image into double-buffered cacheTargets so subsequent
+   * pans & zooms have an instant, smooth 60fps visual backdrop with zero feedback loop or blanking.
    */
   captureVisualCache(viewport) {
     if (!viewport || !this.buffers) return;
-    const gl = this.gl;
-
-    if (!this.cacheTex || this.cacheW !== this.canvas.width || this.cacheH !== this.canvas.height) {
-      if (this.cacheTex) {
-        gl.deleteTexture(this.cacheTex);
-        gl.deleteFramebuffer(this.cacheFbo);
-      }
-      const ct = this._createColorTarget(this.canvas.width, this.canvas.height, false);
-      this.cacheTex = ct.tex;
-      this.cacheFbo = ct.fbo;
-      this.cacheW = ct.w;
-      this.cacheH = ct.h;
+    // If the current atlas hasn't rendered any pixels for this viewport yet (e.g. rapid wheel
+    // scroll while CPU orbit is computing), preserve the existing aligned cache snapshot!
+    if (!this.hasRenderedAnyFrame && this.cacheViewport && this.cacheTargets) {
+      return;
     }
 
-    // Render current Display Shader output directly into cacheFbo
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.cacheFbo);
+    const gl = this.gl;
+
+    if (!this.cacheTargets || this.cacheW !== this.canvas.width || this.cacheH !== this.canvas.height) {
+      if (this.cacheTargets) {
+        this._destroyColorTarget(this.cacheTargets[0]);
+        this._destroyColorTarget(this.cacheTargets[1]);
+      }
+      this.cacheTargets = [
+        this._createColorTarget(this.canvas.width, this.canvas.height, false),
+        this._createColorTarget(this.canvas.width, this.canvas.height, false),
+      ];
+      this.cacheReadIdx = 0;
+      this.cacheW = this.canvas.width;
+      this.cacheH = this.canvas.height;
+      this.cacheViewport = null;
+    }
+
+    const writeIdx = 1 - this.cacheReadIdx;
+    const dst = this.cacheTargets[writeIdx];
+
+    // Render current Display Shader output into dst.fbo while reading any prior cache
+    // from cacheTargets[cacheReadIdx] (never the same texture -> zero WebGL2 feedback loop!).
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, this.cacheW, this.cacheH);
-    this._drawDisplayInternal(viewport, false, false, false);
+    this._drawDisplayInternal(viewport);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
+    this.cacheReadIdx = writeIdx;
     this.cacheViewport = {
       centerRe: viewport.centerRe,
       centerIm: viewport.centerIm,
@@ -588,11 +650,12 @@ export class FractalRenderer {
   drawCachedPreview(liveViewport) {
     const gl = this.gl;
     const xform = this._computeCacheTransform(liveViewport);
+    const cacheTex = this.cacheTargets ? this.cacheTargets[this.cacheReadIdx].tex : null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
 
-    if (!xform.hasCache || !this.cacheTex) {
+    if (!xform.hasCache || !cacheTex) {
       const bg = this.shaderParams.interiorColor;
       gl.clearColor(bg[0], bg[1], bg[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -601,7 +664,7 @@ export class FractalRenderer {
 
     gl.useProgram(this.progCacheBlit);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.cacheTex);
+    gl.bindTexture(gl.TEXTURE_2D, cacheTex);
     gl.uniform1i(this.uCacheBlit.uTex, 0);
     gl.uniform2f(this.uCacheBlit.uCanvasSize, this.canvas.width, this.canvas.height);
     gl.uniform2f(this.uCacheBlit.uOffset, xform.offX, xform.offY);
@@ -620,12 +683,19 @@ export class FractalRenderer {
     const gl = this.gl;
     this.renderGen++;
     this.queryInFlight = false;
+    if (this.frameFence) {
+      gl.deleteSync(this.frameFence);
+      this.frameFence = null;
+    }
     this.mode = mode;
     this.maxIter = maxIter;
     this.aaTargetSamples = aaSamples || 1;
     this.useBLA = useBLA;
     this.currentAASample = 0;
     this.aaSamplesCompleted = 0;
+    this.hasRenderedAnyFrame = false;
+    // Start with a snappy, UI-friendly per-frame GPU work budget; closed-loop fence pacer adapts automatically
+    this.gpuWorkBudget = mode === 'direct' ? 2048 : 384;
 
     if (orbitData) {
       this.uploadOrbitAndBLA(orbitData);
@@ -726,6 +796,7 @@ export class FractalRenderer {
     this.tierStepsDone = [0, 0, 0, 0];
     this.tierTileCursor = 0;
     this.tierWaveBatch = mode === 'direct' ? 256 : 128;
+    this.activeWaveHalfBatch = 0;
 
     this.stats.reusedPct = reusedPct;
     this.stats.renderStartMs = performance.now();
@@ -733,16 +804,47 @@ export class FractalRenderer {
     this.stats.progressPct = 0;
   }
 
+  pauseRender() {
+    this.isRendering = false;
+    if (this.frameFence) {
+      this.gl.deleteSync(this.frameFence);
+      this.frameFence = null;
+    }
+  }
+
   /**
-   * Advance progressive rendering within a ~11ms frame budget so the browser
-   * stays locked at 60fps and newly diverged pixels appear live every frame!
+   * Advance progressive rendering with closed-loop GPU fence pacing (~10ms target GPU slice)
+   * so the browser compositor, UI controls, and pan/zoom navigation stay locked at 60fps
+   * even during the final high-iteration 1x1 and SSAA stages!
    */
-  stepFrame(budgetMs = 11) {
+  stepFrame(cpuBudgetMs = 8) {
     if (!this.isRendering || !this.viewport || !this.buffers) {
       return false;
     }
 
     const gl = this.gl;
+
+    // Non-blocking GPU fence check: never pile up multiple heavy frames in the GPU command queue!
+    if (this.frameFence) {
+      const status = gl.clientWaitSync(this.frameFence, 0, 0);
+      if (status === gl.TIMEOUT_EXPIRED) {
+        // GPU is still finishing the previous slice; yield immediately so UI & input stay instant!
+        return true;
+      }
+      gl.deleteSync(this.frameFence);
+      this.frameFence = null;
+
+      const actualGpuMs = Math.max(1.0, performance.now() - this.fenceSubmitTime);
+      this.lastGpuFrameMs = actualGpuMs;
+
+      // Adapt work budget (tile * steps per frame) to keep real GPU execution time <= ~10ms
+      const targetGpuMs = 10.0;
+      const ratio = Math.max(0.4, Math.min(1.45, targetGpuMs / actualGpuMs));
+      const minBudget = this.mode === 'direct' ? 256 : 64;
+      const maxBudget = this.mode === 'direct' ? 32768 : 6144;
+      this.gpuWorkBudget = Math.max(minBudget, Math.min(maxBudget, this.gpuWorkBudget * ratio));
+    }
+
     const frameStart = performance.now();
 
     // Check asynchronous occlusion query from previous frame
@@ -769,14 +871,28 @@ export class FractalRenderer {
 
     gl.enable(gl.SCISSOR_TEST);
 
-    // Process tiles in current tier within the frame budget
+    let workDispatched = 0;
+    const workBudget = Math.max(64, Math.round(this.gpuWorkBudget));
+
+    // Process tiles in current tier within the GPU work budget
     while (this.isRendering) {
       const tier = BAYER_TIERS[this.currentTier];
       const tiles = tier.tiles;
 
-      // Determine half-batch for paired ping-pong (buf0 -> buf1 -> buf0)
-      const remaining = Math.max(1, this.maxIter - this.tierStepsDone[this.currentTier]);
-      const halfBatch = Math.max(16, Math.min(this.tierWaveBatch, Math.ceil(remaining / 2)));
+      // Lock wave halfBatch at the start of each wave so every tile in the tier advances identically
+      if (this.tierTileCursor === 0 || this.activeWaveHalfBatch <= 0) {
+        const remaining = Math.max(1, this.maxIter - this.tierStepsDone[this.currentTier]);
+        const maxSingleTileHalf = Math.max(
+          16,
+          Math.min(this.mode === 'direct' ? 1024 : 384, Math.floor(workBudget / 2))
+        );
+        this.activeWaveHalfBatch = Math.max(
+          16,
+          Math.min(this.tierWaveBatch, maxSingleTileHalf, Math.ceil(remaining / 2))
+        );
+      }
+      const halfBatch = this.activeWaveHalfBatch;
+      const tileWork = halfBatch * 2;
 
       if (this.mode === 'direct') {
         gl.uniform1i(this.uDirect.uBatchIters, halfBatch);
@@ -784,7 +900,7 @@ export class FractalRenderer {
         gl.uniform1i(this.uPerturb.uBatchIters, halfBatch);
       }
 
-      // Advance tiles in Bayer order until frame budget expires or wave completes
+      // Advance tiles in Bayer order until GPU work budget or CPU budget expires
       while (this.tierTileCursor < tiles.length) {
         const tile = tiles[this.tierTileCursor];
         const vx = tile.ox * this.tileW;
@@ -798,22 +914,26 @@ export class FractalRenderer {
         this._dispatchTilePass(this.buffers[1], this.buffers[0]);
 
         this.tierTileCursor++;
+        workDispatched += tileWork;
 
-        if (performance.now() - frameStart >= budgetMs) {
+        if (workDispatched >= workBudget || performance.now() - frameStart >= cpuBudgetMs) {
           break;
         }
       }
 
       if (this.tierTileCursor < tiles.length) {
-        // Yield to browser so Display Shader renders newly diverged tiles live!
+        // Yield to browser so Display Shader renders newly diverged tiles live at 60fps!
         break;
       }
 
       // Full wave across all tiles of this tier completed
       this.tierTileCursor = 0;
-      this.tierStepsDone[this.currentTier] += halfBatch * 2;
-      // Exponentially ramp batch size for high-iteration areas while keeping early waves super snappy
-      this.tierWaveBatch = Math.min(this.mode === 'direct' ? 2048 : 1024, Math.round(this.tierWaveBatch * 1.5));
+      this.tierStepsDone[this.currentTier] += tileWork;
+      // Gently ramp batch size while keeping single-frame latency strictly bounded
+      this.tierWaveBatch = Math.min(
+        this.mode === 'direct' ? 1024 : 384,
+        Math.round(this.tierWaveBatch * 1.4)
+      );
 
       if (this.tierStepsDone[this.currentTier] >= this.maxIter) {
         this._advanceTier();
@@ -826,7 +946,7 @@ export class FractalRenderer {
         break;
       }
 
-      if (performance.now() - frameStart >= budgetMs) {
+      if (workDispatched >= workBudget || performance.now() - frameStart >= cpuBudgetMs) {
         break;
       }
     }
@@ -838,8 +958,16 @@ export class FractalRenderer {
     this._updateProgressStats();
 
     // Render live display to screen immediately so diverging pixels pop into color!
+    this.hasRenderedAnyFrame = true;
     this.display();
     this.stats.framesRendered++;
+
+    // Insert non-blocking fence sync & flush so next frame measures true GPU completion
+    if (this.isRendering) {
+      this.frameFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      this.fenceSubmitTime = performance.now();
+      gl.flush();
+    }
 
     return this.isRendering;
   }
@@ -960,10 +1088,10 @@ export class FractalRenderer {
 
     // Completed 1x1 tier for current AA sample!
     if (this.aaTargetSamples > 1) {
-      this._accumulateAASample(this.currentAASample === 0);
+      this._storeAASampleLayer(this.currentAASample);
       this.currentAASample++;
       if (this.currentAASample < this.aaTargetSamples) {
-        // Start next jittered AA sample cleanly (preserving aaAccumTex on screen!)
+        // Start next jittered AA sample cleanly (preserving completed SSAA layers on screen!)
         this._clearComputeTarget(this.buffers[0]);
         this.currentTier = 0;
         this.tierStepsDone = [0, 0, 0, 0];
@@ -986,39 +1114,72 @@ export class FractalRenderer {
     this.captureVisualCache(this.viewport);
   }
 
-  _accumulateAASample(isFirstSample) {
+  _storeAASampleLayer(layerIdx) {
     const gl = this.gl;
-    const writeIdx = 1 - this.aaReadIdx;
-    const dst = this.aaBuffers[writeIdx];
+    this._ensureAaSamplesArray(this.aaTargetSamples);
 
     gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-    gl.viewport(0, 0, dst.w, dst.h);
-    this._drawDisplayInternal(this.viewport, true, isFirstSample, false);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.aaLayerFbo);
+    gl.framebufferTextureLayer(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      this.aaSamplesTex,
+      0,
+      layerIdx
+    );
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.viewport(0, 0, this.screenW, this.screenH);
+
+    gl.useProgram(this.progUnpackAA);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.buffers[0].result);
+    gl.uniform1i(this.uUnpackAA.uResultTex, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.buffers[0].stateB);
+    gl.uniform1i(this.uUnpackAA.uStateBTex, 1);
+
+    gl.uniform2i(this.uUnpackAA.uScreenSize, this.screenW, this.screenH);
+    gl.uniform2i(this.uUnpackAA.uTileSize, this.tileW, this.tileH);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    this.aaReadIdx = writeIdx;
-    this.aaSamplesCompleted = isFirstSample ? 1 : this.aaSamplesCompleted + 1;
+    this.aaSamplesCompleted = layerIdx + 1;
   }
 
   _updateProgressStats() {
     if (!this.isRendering) return;
-    if (this.currentAASample > 0) {
-      const sampleFrac = (this.currentTier + this.tierTileCursor / BAYER_TIERS[this.currentTier].tiles.length) / 4;
-      const totalFrac = (this.currentAASample + sampleFrac) / this.aaTargetSamples;
-      this.stats.tierLabel = `SSAA ${this.currentAASample + 1}/${this.aaTargetSamples}`;
-      this.stats.progressPct = Math.min(99, Math.round(totalFrac * 100));
+
+    const weights = [0.04, 0.12, 0.30, 1.0];
+    const prevW = this.currentTier === 0 ? 0 : weights[this.currentTier - 1];
+    const curW = weights[this.currentTier];
+    const tiles = BAYER_TIERS[this.currentTier].tiles;
+
+    // Continuous effective iterations across this tier:
+    // completed full waves + fractional progress of the active wave (never drops on wave reset!)
+    const waveSize = Math.max(1, (this.activeWaveHalfBatch || this.tierWaveBatch) * 2);
+    const effectiveSteps = Math.min(
+      this.maxIter,
+      this.tierStepsDone[this.currentTier] + (this.tierTileCursor / tiles.length) * waveSize
+    );
+    const localFrac = Math.min(1, effectiveSteps / Math.max(1, this.maxIter));
+    const sampleFrac = prevW + (curW - prevW) * localFrac;
+
+    let totalFrac;
+    if (this.aaTargetSamples > 1) {
+      totalFrac = (this.currentAASample + sampleFrac) / this.aaTargetSamples;
+      this.stats.tierLabel =
+        this.currentAASample === 0
+          ? BAYER_TIERS[this.currentTier].name
+          : `SSAA ${this.currentAASample + 1}/${this.aaTargetSamples}`;
     } else {
-      const weights = [0.05, 0.15, 0.35, 1.0];
-      const prevW = this.currentTier === 0 ? 0 : weights[this.currentTier - 1];
-      const curW = weights[this.currentTier];
-      const tiles = BAYER_TIERS[this.currentTier].tiles;
-      const waveFrac = Math.min(1, (this.tierStepsDone[this.currentTier] + 1) / Math.max(1, this.maxIter));
-      const tileFrac = this.tierTileCursor / tiles.length;
-      const localFrac = Math.max(tileFrac * 0.5, waveFrac * 0.9);
+      totalFrac = sampleFrac;
       this.stats.tierLabel = BAYER_TIERS[this.currentTier].name;
-      this.stats.progressPct = Math.min(99, Math.round((prevW + (curW - prevW) * localFrac) * 100));
     }
+
+    const nextPct = Math.min(99, Math.floor(totalFrac * 100));
+    this.stats.progressPct = Math.max(this.stats.progressPct, nextPct);
   }
 
   /**
@@ -1031,11 +1192,10 @@ export class FractalRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    const useAA = this.aaSamplesCompleted > 0;
-    this._drawDisplayInternal(this.viewport, false, false, useAA);
+    this._drawDisplayInternal(this.viewport);
   }
 
-  _drawDisplayInternal(vp, shadeToAA, resetAA, useAA) {
+  _drawDisplayInternal(vp) {
     const gl = this.gl;
     const p = this.shaderParams;
 
@@ -1053,28 +1213,26 @@ export class FractalRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.gradientTex);
     gl.uniform1i(this.uDisplay.uGradientTex, 2);
 
-    const xform = !shadeToAA && this.cacheTex ? this._computeCacheTransform(vp) : { hasCache: false, scale: 1, offX: 0, offY: 0 };
+    const cacheTex = this.cacheTargets ? this.cacheTargets[this.cacheReadIdx].tex : null;
+    const xform = cacheTex ? this._computeCacheTransform(vp) : { hasCache: false, scale: 1, offX: 0, offY: 0 };
     gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, this.cacheTex || this.gradientTex);
+    gl.bindTexture(gl.TEXTURE_2D, xform.hasCache && cacheTex ? cacheTex : this.gradientTex);
     gl.uniform1i(this.uDisplay.uCacheTex, 3);
 
+    const aaCount = this.aaSamplesTex ? this.aaSamplesCompleted : 0;
     gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.aaBuffers[this.aaReadIdx].tex);
-    gl.uniform1i(this.uDisplay.uAaAccumTex, 4);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, aaCount > 0 ? this.aaSamplesTex : this.dummyAaArrayTex);
+    gl.uniform1i(this.uDisplay.uAaSamplesTex, 4);
 
     gl.uniform2i(this.uDisplay.uScreenSize, this.screenW, this.screenH);
     gl.uniform2i(this.uDisplay.uTileSize, this.tileW, this.tileH);
-    if (shadeToAA) {
-      gl.uniform2f(this.uDisplay.uCanvasSize, this.screenW, this.screenH);
-    } else {
-      gl.uniform2f(this.uDisplay.uCanvasSize, this.canvas.width, this.canvas.height);
-    }
+    gl.uniform2f(this.uDisplay.uCanvasSize, this.canvas.width, this.canvas.height);
 
     gl.uniform1i(this.uDisplay.uHasCache, xform.hasCache ? 1 : 0);
     gl.uniform2f(this.uDisplay.uCacheOffset, xform.offX, xform.offY);
     gl.uniform1f(this.uDisplay.uCacheScale, xform.scale);
 
-    gl.uniform1i(this.uDisplay.uUseAA, useAA ? 1 : 0);
+    gl.uniform1i(this.uDisplay.uAaSampleCount, aaCount);
     gl.uniform1f(this.uDisplay.uGradScale, p.gradScale);
     gl.uniform1f(this.uDisplay.uGradOffset, p.gradOffset);
     gl.uniform1i(this.uDisplay.uColorCurve, p.colorCurve);
@@ -1087,8 +1245,6 @@ export class FractalRenderer {
       p.interiorColor[1],
       p.interiorColor[2]
     );
-    gl.uniform1i(this.uDisplay.uShadeToAA, shadeToAA ? 1 : 0);
-    gl.uniform1i(this.uDisplay.uResetAA, resetAA ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
