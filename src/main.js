@@ -76,6 +76,7 @@ class FractalExplorerApp {
       autoIter: true,
       resolutionScale: 1.0,
       aaSamples: 1,
+      renderStyle: 'progressive', // 'progressive' | 'batch'
       useBLA: true,
       useNewton: true,
       forcePerturb: false,
@@ -334,6 +335,12 @@ class FractalExplorerApp {
 
     this._bindSegmented('ctrl-aa', (val) => {
       this.settings.aaSamples = parseInt(val, 10);
+      this.requestRender({ immediate: true });
+    });
+
+    this._bindSegmented('ctrl-render-style', (val) => {
+      this.settings.renderStyle = val;
+      this.renderer.captureVisualCache(this.viewport);
       this.requestRender({ immediate: true });
     });
 
@@ -925,6 +932,7 @@ class FractalExplorerApp {
         mode: 'direct',
         maxIter: this.settings.maxIter,
         aaSamples: this.settings.aaSamples,
+        renderStyle: this.settings.renderStyle,
         useBLA: false,
         sameRefOrbit: sameViewport,
       });
@@ -980,6 +988,7 @@ class FractalExplorerApp {
         mode: 'perturbation',
         maxIter: this.settings.maxIter,
         aaSamples: this.settings.aaSamples,
+        renderStyle: this.settings.renderStyle,
         useBLA: this.settings.useBLA,
         orbitData: msg,
         sameRefOrbit: false,
@@ -1050,8 +1059,9 @@ class FractalExplorerApp {
     this.hudProgressFill.style.width = `${this.isGestureActive ? 100 : displayPct}%`;
 
     if (this.lastRenderMode === 'perturbation') {
+      const f32Tag = this.renderer.perturbFastMode ? ' F32' : '';
       const blaTag = this.settings.useBLA ? ' + BLA' : '';
-      this.hudBadge.textContent = `Perturb${blaTag}`;
+      this.hudBadge.textContent = `Perturb${f32Tag}${blaTag}`;
       this.hudBadge.className = 'badge badge-perturb';
     } else {
       this.hudBadge.textContent = 'GPU Direct';
@@ -1075,7 +1085,7 @@ class FractalExplorerApp {
       this.teleCpuMs.textContent = '0 ms';
     } else {
       const info = this.lastOrbitInfo;
-      this.teleEngine.textContent = 'Perturb + Zhuoran';
+      this.teleEngine.textContent = this.renderer.stats.engineDetail || 'Perturb + Zhuoran';
       this.teleOrbit.textContent = `${info.refLen.toLocaleString()} pts`;
       this.telePeriod.textContent =
         info.foundPeriod > 0 ? `p = ${info.foundPeriod}` : 'Center ref';

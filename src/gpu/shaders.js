@@ -31,6 +31,8 @@ uniform sampler2D uResult;
 
 uniform ivec2 uScreenSize;
 uniform ivec2 uTileSize;
+uniform int uTileMode;     // 0 = Bayer 8x8 atlas, 1 = Contiguous tile-batch
+uniform ivec2 uTileOrigin; // Screen pixel origin of current batch tile (when uTileMode == 1)
 uniform vec2 uCenter;      // Complex center (re, im)
 uniform float uPixelStep;  // Complex units per pixel
 uniform vec2 uJitter;      // Subpixel AA jitter in [-0.5, 0.5]
@@ -62,13 +64,19 @@ void main() {
     return;
   }
 
-  // Inverse Bayer atlas mapping: (ax, ay) -> screen (px, py)
-  int ox = aCoord.x / uTileSize.x;
-  int oy = aCoord.y / uTileSize.y;
-  int tx = aCoord.x - ox * uTileSize.x;
-  int ty = aCoord.y - oy * uTileSize.y;
-  int px = (tx << 3) | ox;
-  int py = (ty << 3) | oy;
+  int px, py;
+  if (uTileMode != 0) {
+    px = uTileOrigin.x + aCoord.x;
+    py = uTileOrigin.y + aCoord.y;
+  } else {
+    // Inverse Bayer atlas mapping: (ax, ay) -> screen (px, py)
+    int ox = aCoord.x / uTileSize.x;
+    int oy = aCoord.y / uTileSize.y;
+    int tx = aCoord.x - ox * uTileSize.x;
+    int ty = aCoord.y - oy * uTileSize.y;
+    px = (tx << 3) | ox;
+    py = (ty << 3) | oy;
+  }
 
   if (px >= uScreenSize.x || py >= uScreenSize.y) {
     outStateA = stA;
@@ -187,6 +195,8 @@ uniform int uBlaCounts[24];
 
 uniform ivec2 uScreenSize;
 uniform ivec2 uTileSize;
+uniform int uTileMode;     // 0 = Bayer 8x8 atlas, 1 = Contiguous tile-batch
+uniform ivec2 uTileOrigin;
 // Offset from reference point to viewport center in FloatExp (separate re, im)
 uniform float uOffReM;
 uniform int uOffReE;
@@ -359,13 +369,19 @@ void main() {
     return;
   }
 
-  // Inverse Bayer atlas mapping
-  int ox = aCoord.x / uTileSize.x;
-  int oy = aCoord.y / uTileSize.y;
-  int tx = aCoord.x - ox * uTileSize.x;
-  int ty = aCoord.y - oy * uTileSize.y;
-  int px = (tx << 3) | ox;
-  int py = (ty << 3) | oy;
+  int px, py;
+  if (uTileMode != 0) {
+    px = uTileOrigin.x + aCoord.x;
+    py = uTileOrigin.y + aCoord.y;
+  } else {
+    // Inverse Bayer atlas mapping
+    int ox = aCoord.x / uTileSize.x;
+    int oy = aCoord.y / uTileSize.y;
+    int tx = aCoord.x - ox * uTileSize.x;
+    int ty = aCoord.y - oy * uTileSize.y;
+    px = (tx << 3) | ox;
+    py = (ty << 3) | oy;
+  }
 
   if (px >= uScreenSize.x || py >= uScreenSize.y) {
     outStateA = stA;
@@ -779,16 +795,32 @@ void main() {
   int px = clamp(int(floor(screenUV.x * float(uScreenSize.x))), 0, uScreenSize.x - 1);
   int py = clamp(int(floor(screenUV.y * float(uScreenSize.y))), 0, uScreenSize.y - 1);
 
-  // Live real-time SSAA shading from raw R32F subpixel sample layers!
+  // Live real-time SSAA / Batch shading from raw R32F subpixel sample layers!
   // Preserves full anti-aliasing instantaneously across all shader, gradient, and lighting edits.
   if (uAaSampleCount > 0) {
     vec3 sumCol = vec3(0.0);
+    int validSamples = 0;
     for (int s = 0; s < 16; s++) {
       if (s >= uAaSampleCount) break;
       float si = texelFetch(uAaSamplesTex, ivec3(px, py, s), 0).r;
+      // Sentinel < -1.5 means this contiguous batch tile hasn't finished sample s yet
+      if (si < -1.5) continue;
       sumCol += shadeSampleLayer(si, px, py, s);
+      validSamples++;
     }
-    fragColor = vec4(sumCol / float(uAaSampleCount), 1.0);
+    if (validSamples > 0) {
+      fragColor = vec4(sumCol / float(validSamples), 1.0);
+      return;
+    }
+    // Unfinished tile in Batch Mode sample 0: seamlessly show reprojected viewport cache!
+    if (uHasCache != 0) {
+      vec2 cacheUV = screenUV * uCacheScale + uCacheOffset;
+      if (cacheUV.x >= 0.0 && cacheUV.x <= 1.0 && cacheUV.y >= 0.0 && cacheUV.y <= 1.0) {
+        fragColor = vec4(texture(uCacheTex, cacheUV).rgb, 1.0);
+        return;
+      }
+    }
+    fragColor = vec4(uInteriorColor * 0.85 + vec3(0.02, 0.025, 0.04), 1.0);
     return;
   }
 
@@ -859,6 +891,238 @@ void main() {
     discard;
   }
   fragColor = vec4(1.0);
+}
+`;
+
+// ============================================================================
+// Fast Hardware Float32 Perturbation Compute Shader (Zooms ~2,000x to ~10^25)
+// Pure hardware vec2 FMA + Zhuoran Rebasing + BLA (4-byte R32F radius pre-check)
+// Automatically selected whenever orbit, BLA, and pixelStep exponents stay inside
+// safe float32 range; falls back to full FloatExp2 automatically at deeper zooms.
+// ============================================================================
+export const PERTURB_FAST_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uStateA;
+uniform highp isampler2D uStateB;
+uniform sampler2D uResult;
+
+uniform sampler2D uOrbitFastTex;  // RG32F, width 4096: Z_m = (re, im)
+uniform sampler2D uBlaABTex;      // RGBA32F, width 4096: (Ax, Ay, Bx, By)
+uniform sampler2D uBlaRadTex;     // R32F, width 4096: validity radius r
+uniform int uRefLen;
+uniform int uUseBLA;
+uniform int uBlaMaxLevel;
+uniform int uBlaOffsets[24];
+uniform int uBlaCounts[24];
+
+uniform ivec2 uScreenSize;
+uniform ivec2 uTileSize;
+uniform int uTileMode;     // 0 = Bayer 8x8 atlas, 1 = Contiguous tile-batch
+uniform ivec2 uTileOrigin;
+uniform vec2 uRefOffset;   // (center - ref) in float32
+uniform float uPixelStep;  // complex units per pixel in float32
+uniform vec2 uJitter;
+
+uniform int uMaxIter;
+uniform int uBatchIters;
+
+layout(location = 0) out vec4 outStateA;
+layout(location = 1) out ivec4 outStateB;
+layout(location = 2) out vec4 outResult;
+
+vec2 fetchOrbitFast(int idx) {
+  return texelFetch(uOrbitFastTex, ivec2(idx & 4095, idx >> 12), 0).rg;
+}
+
+float fetchBLARadius(int nodeIdx) {
+  return texelFetch(uBlaRadTex, ivec2(nodeIdx & 4095, nodeIdx >> 12), 0).r;
+}
+
+vec4 fetchBLAAB(int nodeIdx) {
+  return texelFetch(uBlaABTex, ivec2(nodeIdx & 4095, nodeIdx >> 12), 0);
+}
+
+int ctzPos(int m) {
+  int lb = m & -m;
+  return ((floatBitsToInt(float(lb)) >> 23) & 0xFF) - 127;
+}
+
+void main() {
+  ivec2 aCoord = ivec2(gl_FragCoord.xy);
+  vec4 stA = texelFetch(uStateA, aCoord, 0);
+  ivec4 stB = texelFetch(uStateB, aCoord, 0);
+  vec4 res = texelFetch(uResult, aCoord, 0);
+
+  int status = stB.w;
+  if (status == 2 || status == 3) {
+    outStateA = stA;
+    outStateB = stB;
+    outResult = res;
+    return;
+  }
+  if (status == 4 && stB.z >= uMaxIter) {
+    outStateA = stA;
+    outStateB = stB;
+    outResult = res;
+    return;
+  }
+
+  int px, py;
+  if (uTileMode != 0) {
+    px = uTileOrigin.x + aCoord.x;
+    py = uTileOrigin.y + aCoord.y;
+  } else {
+    int ox = aCoord.x / uTileSize.x;
+    int oy = aCoord.y / uTileSize.y;
+    int tx = aCoord.x - ox * uTileSize.x;
+    int ty = aCoord.y - oy * uTileSize.y;
+    px = (tx << 3) | ox;
+    py = (ty << 3) | oy;
+  }
+
+  if (px >= uScreenSize.x || py >= uScreenSize.y) {
+    outStateA = stA;
+    outStateB = ivec4(0, 0, 0, 3);
+    outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+    return;
+  }
+
+  vec2 pixOff = vec2(
+    float(px) + 0.5 + uJitter.x - 0.5 * float(uScreenSize.x),
+    float(py) + 0.5 + uJitter.y - 0.5 * float(uScreenSize.y)
+  );
+  vec2 dc = uRefOffset + pixOff * uPixelStep;
+
+  vec2 delta;
+  int m;
+  int iter;
+
+  if (status == 0) {
+    delta = vec2(0.0);
+    m = 0;
+    iter = 0;
+    status = 1;
+  } else {
+    delta = stA.xy;
+    m = stB.y;
+    iter = stB.z;
+    status = 1;
+  }
+
+  int stepBudget = uBatchIters;
+  float smoothVal = -1.0;
+
+  for (int s = 0; s < stepBudget; s++) {
+    if (iter >= uMaxIter) {
+      status = 4;
+      smoothVal = -1.0;
+      break;
+    }
+
+    bool skipped = false;
+    if (uUseBLA != 0 && m > 0 && uBlaMaxLevel > 0) {
+      int maxK = min(uBlaMaxLevel, ctzPos(m));
+      float md = max(abs(delta.x), abs(delta.y));
+      for (int k = maxK; k >= 1; k--) {
+        int skipLen = 1 << k;
+        if (iter + skipLen > uMaxIter) continue;
+        int idx = m >> k;
+        if (idx >= uBlaCounts[k]) continue;
+
+        int nodeIdx = uBlaOffsets[k] + idx;
+        float r = fetchBLARadius(nodeIdx);
+        if (r <= 0.0 || md >= r) continue;
+        bool valid = (md < r * 0.70710678);
+        if (!valid) {
+          float sc = (r < 1e-15) ? 1.8446744e19 : 1.0;
+          vec2 ds = delta * sc;
+          float rs = r * sc;
+          valid = (dot(ds, ds) < rs * rs);
+        }
+        if (valid) {
+          vec4 ab = fetchBLAAB(nodeIdx);
+          vec2 ad = vec2(ab.x * delta.x - ab.y * delta.y, ab.x * delta.y + ab.y * delta.x);
+          vec2 bc = vec2(ab.z * dc.x - ab.w * dc.y, ab.z * dc.y + ab.w * dc.x);
+          delta = ad + bc;
+          m += skipLen;
+          iter += skipLen;
+          skipped = true;
+          break;
+        }
+      }
+    }
+
+    if (!skipped) {
+      vec2 Zm = fetchOrbitFast(m);
+      vec2 twoZm = 2.0 * Zm;
+      vec2 lin = vec2(twoZm.x * delta.x - twoZm.y * delta.y, twoZm.x * delta.y + twoZm.y * delta.x);
+      vec2 sq = vec2((delta.x + delta.y) * (delta.x - delta.y), 2.0 * delta.x * delta.y);
+      delta = lin + sq + dc;
+      m += 1;
+      iter += 1;
+    }
+
+    vec2 Znext = fetchOrbitFast(m);
+    vec2 z = Znext + delta;
+
+    float mz = max(abs(z.x), abs(z.y));
+    if (mz > 181.0) {
+      float r2 = dot(z, z);
+      if (r2 > 65536.0) {
+        smoothVal = float(iter) + 1.0 - log2(0.5 * log2(max(r2, 4.0)));
+        status = 2;
+        break;
+      }
+    }
+
+    // Underflow-safe Zhuoran rebasing down to 10^-30
+    bool doRebase = (m >= uRefLen);
+    if (!doRebase) {
+      float md = max(abs(delta.x), abs(delta.y));
+      if (mz < md * 1.414214) {
+        float cm = max(md, mz);
+        float sc = (cm < 1e-15) ? 1.8446744e19 : 1.0;
+        vec2 zs = z * sc;
+        vec2 ds = delta * sc;
+        doRebase = (dot(zs, zs) < dot(ds, ds));
+      }
+    }
+    if (doRebase) {
+      delta = z;
+      m = 0;
+    }
+  }
+
+  if (status == 1 && iter >= uMaxIter) {
+    status = 4;
+    smoothVal = -1.0;
+  }
+
+  outStateA = vec4(delta.x, delta.y, 0.0, 0.0);
+  outStateB = ivec4(0, m, iter, status);
+  outResult = (status >= 2) ? vec4(smoothVal, 1.0, 0.0, 0.0) : res;
+}
+`;
+
+// ============================================================================
+// Copy Completed Contiguous Batch Tile -> Dense R32F Layer in SSAA Texture Array
+// ============================================================================
+export const COPY_BATCH_TILE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uTileResultTex;
+uniform highp isampler2D uTileStateBTex;
+uniform ivec2 uTileOrigin;
+
+out float outSmoothIter;
+
+void main() {
+  ivec2 local = ivec2(gl_FragCoord.xy) - uTileOrigin;
+  int st = texelFetch(uTileStateBTex, local, 0).w;
+  outSmoothIter = (st >= 2) ? texelFetch(uTileResultTex, local, 0).x : -1.0;
 }
 `;
 
