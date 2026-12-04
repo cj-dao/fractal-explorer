@@ -124,6 +124,38 @@ body.zen-mode .ui-overlay {
   letter-spacing: 0.02em;
 }
 
+.mode-switch {
+  display: inline-flex;
+  background: rgba(0, 0, 0, 0.36);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mode-switch button {
+  height: 21px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+
+.mode-switch button:hover {
+  color: var(--text);
+}
+
+.mode-switch button.active {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+
 .badge {
   margin-left: auto;
   font-size: 10px;
@@ -317,7 +349,7 @@ body.zen-mode .ui-overlay {
    ============================================================================ */
 .toast {
   position: fixed;
-  bottom: 22px;
+  top: 16px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
@@ -970,6 +1002,161 @@ input[type="color"] {
 .shortcut-list b {
   color: var(--text);
   font-weight: 550;
+}
+
+/* ============================================================================
+   Mandelbrot PiP Navigator Window (Julia Set Mode)
+   ============================================================================ */
+.pip-window {
+  position: fixed;
+  bottom: 66px;
+  left: 16px;
+  z-index: 22;
+  width: 262px;
+  display: flex;
+  flex-direction: column;
+  background: var(--glass-strong);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  transition: width 0.18s ease, opacity 0.22s ease;
+}
+
+.pip-window.expanded {
+  width: 368px;
+}
+
+.pip-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 7px 0 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid var(--border);
+  cursor: move;
+}
+
+.pip-title {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--text);
+}
+
+.pip-c-tag {
+  display: inline-block;
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-style: italic;
+  font-weight: 700;
+}
+
+.pip-zoom {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.pip-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pip-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.pip-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text);
+}
+
+.pip-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 184px;
+  background: #05070c;
+  overflow: hidden;
+  transition: height 0.18s ease;
+}
+
+.pip-window.expanded .pip-canvas-wrap {
+  height: 258px;
+}
+
+#pip-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+
+#pip-canvas.dragging {
+  cursor: grabbing;
+}
+
+.pip-crosshair {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 18px;
+  height: 18px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.pip-crosshair::before,
+.pip-crosshair::after {
+  content: "";
+  position: absolute;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.95);
+}
+
+.pip-crosshair::before {
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  transform: translateY(-50%);
+}
+
+.pip-crosshair::after {
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  transform: translateX(-50%);
+}
+
+.pip-footer {
+  padding: 4px 9px;
+  font-size: 10px;
+  color: var(--text-dim);
+  background: rgba(0, 0, 0, 0.3);
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 680px) {

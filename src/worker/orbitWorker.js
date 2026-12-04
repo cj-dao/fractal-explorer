@@ -26,6 +26,7 @@ import {
   bfToNumberFast,
   bfToFloatExp,
   bfComplexToFEC,
+  bfRescale,
 } from '../math/bigfixed.js';
 
 const ESCAPE_R2 = 65536.0; // R = 256 for silky smooth escape coloring
@@ -227,7 +228,17 @@ async function findNucleusNewtonRaphson(cRe, cIm, P, boxRadiusFE, maxSearchIter,
  * Stores exact FloatExp2 quads [Zx_mant, Zy_mant, Z_exp, 0] in Float32Array for RGBA32F GPU texture,
  * preserving full 24-bit mantissa precision even when |Z_n| dips below 2^-52 or 2^-126 near periodic nuclei!
  */
-async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, maxRefLen, jobId) {
+async function computeReferenceOrbit(
+  refRe,
+  refIm,
+  P,
+  maxIter,
+  knownPeriod,
+  maxRefLen,
+  jobId,
+  startX = 0n,
+  startY = 0n
+) {
   const shiftP = BigInt(P);
   const shiftPm1 = BigInt(P - 1);
 
@@ -240,11 +251,12 @@ async function computeReferenceOrbit(refRe, refIm, P, maxIter, knownPeriod, maxR
   // +1 so Z[refLen] is always valid for rebasing check at m == refLen
   // 4 floats per orbit point: [xm, ym, exp, 0]
   const orbit = new Float32Array((targetLen + 1) * 4);
-  let x = 0n;
-  let y = 0n;
-  orbit[0] = 0;
-  orbit[1] = 0;
-  orbit[2] = ZERO_EXP;
+  let x = startX;
+  let y = startY;
+  const z0FEC = bfComplexToFastFEC(x, y, P);
+  orbit[0] = z0FEC.x;
+  orbit[1] = z0FEC.y;
+  orbit[2] = z0FEC.e;
   orbit[3] = 0;
 
   let refLen = 0;
@@ -531,10 +543,155 @@ self.onmessage = async (e) => {
     boxRadiusFE,
     useNewton,
     useBLA,
+    juliaMode,
+    juliaCenterRe,
+    juliaCenterIm,
+    juliaPrecision,
+    useOriginRef,
   } = msg;
 
   activeJobId = jobId;
   const tStart = performance.now();
+
+  // ---- JULIA PERTURBATION PATH ----
+  if (juliaMode) {
+    const P = Math.max(precision, juliaPrecision || precision);
+    const cRe = bfRescale(centerRe, precision, P);
+    const cIm = bfRescale(centerIm, precision, P);
+    const jRe = bfRescale(juliaCenterRe, juliaPrecision || precision, P);
+    const jIm = bfRescale(juliaCenterIm, juliaPrecision || precision, P);
+
+    const tOrbit = performance.now();
+    const isOrigin = Boolean(useOriginRef) || (jRe === 0n && jIm === 0n);
+
+    let finalOrbit;
+    let refLen;
+    let refEscaped;
+    let rebaseIdx = 0;
+    let rebaseLen = 0;
+    let offsetReFE;
+    let offsetImFE;
+
+    if (isOrigin) {
+      const orbitRes = await computeReferenceOrbit(
+        cRe,
+        cIm,
+        P,
+        maxIter,
+        0,
+        maxRefLen,
+        jobId,
+        0n,
+        0n
+      );
+      if (!orbitRes || jobId !== activeJobId) return;
+      finalOrbit = orbitRes.orbit;
+      refLen = orbitRes.refLen;
+      refEscaped = orbitRes.escaped;
+      rebaseIdx = 0;
+      rebaseLen = refLen;
+      offsetReFE = bfToFloatExp(jRe, P);
+      offsetImFE = bfToFloatExp(jIm, P);
+    } else {
+      // Deep off-origin Julia zoom: primary orbit starts at z_center, and we append the
+      // critical orbit (W_0 = 0) at rebaseIdx for exact Zhuoran rebasing near 0!
+      const halfCap = Math.max(1024, Math.floor((maxRefLen || 10000000) * 0.5) - 4);
+      const orbitRes = await computeReferenceOrbit(
+        cRe,
+        cIm,
+        P,
+        maxIter,
+        0,
+        halfCap,
+        jobId,
+        jRe,
+        jIm
+      );
+      if (!orbitRes || jobId !== activeJobId) return;
+
+      const critCap = Math.max(1024, (maxRefLen || 10000000) - orbitRes.refLen - 4);
+      const critRes = await computeReferenceOrbit(
+        cRe,
+        cIm,
+        P,
+        maxIter,
+        0,
+        critCap,
+        jobId,
+        0n,
+        0n
+      );
+      if (!critRes || jobId !== activeJobId) return;
+
+      refLen = orbitRes.refLen;
+      refEscaped = orbitRes.escaped;
+      rebaseIdx = refLen + 1;
+      rebaseLen = rebaseIdx + critRes.refLen;
+
+      finalOrbit = new Float32Array((rebaseLen + 1) * 4);
+      finalOrbit.set(orbitRes.orbit.subarray(0, (refLen + 1) * 4), 0);
+      finalOrbit.set(critRes.orbit.subarray(0, (critRes.refLen + 1) * 4), rebaseIdx * 4);
+
+      offsetReFE = { m: 0, e: -1000000000 };
+      offsetImFE = { m: 0, e: -1000000000 };
+    }
+    const orbitMs = performance.now() - tOrbit;
+
+    // Build BLA tree on 0..refLen with dcMax = 0 (since delta_c == 0 in Julia sets!)
+    let blaRes = {
+      blaData: new Float32Array(8),
+      levelOffsets: new Int32Array(24),
+      levelCounts: new Int32Array(24),
+      maxLevel: 0,
+      nodeCount: 0,
+      validNodes: 0,
+    };
+    let blaMs = 0;
+    if (useBLA && refLen >= 4) {
+      const tBla = performance.now();
+      const zeroDC = { m: 0, e: -1000000000 };
+      const built = await buildBLATree(finalOrbit, refLen, zeroDC, jobId);
+      if (!built || jobId !== activeJobId) return;
+      blaRes = built;
+      blaMs = performance.now() - tBla;
+    }
+
+    const totalMs = performance.now() - tStart;
+    self.postMessage(
+      {
+        type: 'result',
+        jobId,
+        orbit: finalOrbit,
+        refLen,
+        totalOrbitPoints: rebaseLen + 1,
+        rebaseIdx,
+        rebaseLen,
+        refEscaped,
+        foundPeriod: 0,
+        offsetReFE,
+        offsetImFE,
+        blaData: blaRes.blaData,
+        blaOffsets: blaRes.levelOffsets,
+        blaCounts: blaRes.levelCounts,
+        blaMaxLevel: blaRes.maxLevel,
+        blaNodeCount: blaRes.nodeCount,
+        blaValidNodes: blaRes.validNodes,
+        timings: {
+          newtonMs: 0,
+          orbitMs,
+          blaMs,
+          totalMs,
+        },
+      },
+      [
+        finalOrbit.buffer,
+        blaRes.blaData.buffer,
+        blaRes.levelOffsets.buffer,
+        blaRes.levelCounts.buffer,
+      ]
+    );
+    return;
+  }
 
   let refRe = centerRe;
   let refIm = centerIm;
@@ -609,6 +766,9 @@ self.onmessage = async (e) => {
       jobId,
       orbit: orbitRes.orbit,
       refLen: orbitRes.refLen,
+      totalOrbitPoints: orbitRes.refLen + 1,
+      rebaseIdx: 0,
+      rebaseLen: orbitRes.refLen,
       refEscaped: orbitRes.escaped,
       foundPeriod,
       offsetReFE,

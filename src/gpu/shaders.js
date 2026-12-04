@@ -36,6 +36,8 @@ uniform ivec2 uTileOrigin; // Screen pixel origin of current batch tile (when uT
 uniform vec2 uCenter;      // Complex center (re, im)
 uniform float uPixelStep;  // Complex units per pixel
 uniform vec2 uJitter;      // Subpixel AA jitter in [-0.5, 0.5]
+uniform int uJuliaMode;    // 0 = Mandelbrot, 1 = Julia
+uniform vec2 uJuliaC;      // Parameter c for Julia mode
 uniform int uMaxIter;
 uniform int uBatchIters;
 
@@ -85,34 +87,40 @@ void main() {
     return;
   }
 
-  vec2 c = uCenter + vec2(
+  vec2 pCoord = uCenter + vec2(
     (float(px) + 0.5 + uJitter.x - 0.5 * float(uScreenSize.x)) * uPixelStep,
     (float(py) + 0.5 + uJitter.y - 0.5 * float(uScreenSize.y)) * uPixelStep
   );
+  vec2 c = (uJuliaMode != 0) ? uJuliaC : pCoord;
 
   float zx, zy, oxz, oyz;
   int periodLimit, periodStep, iter;
 
   if (status == 0) {
-    // Analytical cardioid & period-2 bulb interior check (0-iteration bailout!)
-    float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
-    if (q * (q + (c.x - 0.25)) <= 0.25 * c.y * c.y) {
-      outStateA = vec4(0.0);
-      outStateB = ivec4(0, 0, uMaxIter, 3);
-      outResult = vec4(-1.0, 1.0, 0.0, 0.0);
-      return;
+    if (uJuliaMode == 0) {
+      // Analytical cardioid & period-2 bulb interior check (0-iteration bailout for Mandelbrot!)
+      float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
+      if (q * (q + (c.x - 0.25)) <= 0.25 * c.y * c.y) {
+        outStateA = vec4(0.0);
+        outStateB = ivec4(0, 0, uMaxIter, 3);
+        outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+        return;
+      }
+      float b = (c.x + 1.0) * (c.x + 1.0) + c.y * c.y;
+      if (b <= 0.0625) {
+        outStateA = vec4(0.0);
+        outStateB = ivec4(0, 0, uMaxIter, 3);
+        outResult = vec4(-1.0, 1.0, 0.0, 0.0);
+        return;
+      }
+      zx = 0.0;
+      zy = 0.0;
+    } else {
+      zx = pCoord.x;
+      zy = pCoord.y;
     }
-    float b = (c.x + 1.0) * (c.x + 1.0) + c.y * c.y;
-    if (b <= 0.0625) {
-      outStateA = vec4(0.0);
-      outStateB = ivec4(0, 0, uMaxIter, 3);
-      outResult = vec4(-1.0, 1.0, 0.0, 0.0);
-      return;
-    }
-    zx = 0.0;
-    zy = 0.0;
-    oxz = 0.0;
-    oyz = 0.0;
+    oxz = zx;
+    oyz = zy;
     periodLimit = 8;
     periodStep = 0;
     iter = 0;
@@ -188,6 +196,9 @@ uniform sampler2D uResult;
 uniform sampler2D uOrbitTex;   // RGBA32F, width 4096: Z_m as FloatExp2 (xm, ym, exp, 0)
 uniform sampler2D uBlaTex;     // RGBA32F, width 4096 (2 texels per node = 2048 nodes/row)
 uniform int uRefLen;
+uniform int uJuliaMode;        // 0 = Mandelbrot (dc != 0, dz0 = 0), 1 = Julia (dc = 0, dz0 != 0)
+uniform int uRebaseIdx;        // 0 for Mandelbrot / origin-ref Julia; critical-orbit offset for off-origin Julia
+uniform int uRebaseLen;        // End index of rebase orbit (equals uRefLen when uRebaseIdx == 0)
 uniform int uUseBLA;
 uniform int uBlaMaxLevel;
 uniform int uBlaOffsets[24];
@@ -390,21 +401,31 @@ void main() {
     return;
   }
 
-  // Compute exact pixel offset dc = (center - ref) + pixelDelta in FloatExp2
+  // Compute pixel offset: dc for Mandelbrot, or dz0 for Julia (where dc == 0)
   vec2 pixOff = vec2(
     float(px) + 0.5 + uJitter.x - 0.5 * float(uScreenSize.x),
     float(py) + 0.5 + uJitter.y - 0.5 * float(uScreenSize.y)
   );
   FE2 pixFE = feNormalize(pixOff * uPixelStepM, uPixelStepE);
   FE2 refOffFE = feFromScalars(uOffReM, uOffReE, uOffImM, uOffImE);
-  FE2 dc = feAdd(refOffFE, pixFE);
+  FE2 pixDelta = feAdd(refOffFE, pixFE);
+  FE2 dc;
+  if (uJuliaMode != 0) {
+    dc = FE2(vec2(0.0), ZERO_EXP);
+  } else {
+    dc = pixDelta;
+  }
 
   FE2 delta;
   int m;
   int iter;
 
   if (status == 0) {
-    delta = FE2(vec2(0.0), ZERO_EXP);
+    if (uJuliaMode != 0) {
+      delta = pixDelta;
+    } else {
+      delta = FE2(vec2(0.0), ZERO_EXP);
+    }
     m = 0;
     iter = 0;
     status = 1;
@@ -427,7 +448,7 @@ void main() {
     }
 
     bool skipped = false;
-    if (uUseBLA != 0 && m > 0 && uBlaMaxLevel > 0) {
+    if (uUseBLA != 0 && m > 0 && m < uRefLen && uBlaMaxLevel > 0) {
       int maxK = min(uBlaMaxLevel, ctzPos(m));
       for (int k = maxK; k >= 1; k--) {
         int skipLen = 1 << k;
@@ -441,8 +462,12 @@ void main() {
         int rE = int(t1.w);
         if (feMagLessScalar(delta, rM, rE)) {
           FE2 A = FE2(t0.xy, int(t1.x));
-          FE2 B = FE2(t0.zw, int(t1.y));
-          delta = feAdd(feMul(A, delta), feMul(B, dc));
+          if (uJuliaMode != 0) {
+            delta = feMul(A, delta);
+          } else {
+            FE2 B = FE2(t0.zw, int(t1.y));
+            delta = feAdd(feMul(A, delta), feMul(B, dc));
+          }
           m += skipLen;
           iter += skipLen;
           skipped = true;
@@ -457,7 +482,11 @@ void main() {
       FE2 twoZm = FE2(Zm.v, (Zm.e <= -500000) ? Zm.e : (Zm.e + 1));
       FE2 term1 = feMul(twoZm, delta);
       FE2 term2 = feSquare(delta);
-      delta = feAdd(feAdd(term1, term2), dc);
+      if (uJuliaMode != 0) {
+        delta = feAdd(term1, term2);
+      } else {
+        delta = feAdd(feAdd(term1, term2), dc);
+      }
       m += 1;
       iter += 1;
     }
@@ -473,10 +502,11 @@ void main() {
       break;
     }
 
-    // Zhuoran Rebasing: exact reset to Z_0 = 0 whenever |z| < |delta| or m >= uRefLen
-    if (m >= uRefLen || feMagLess(z, delta)) {
+    // Zhuoran Rebasing: exact reset to critical orbit (Z[uRebaseIdx] == 0) whenever |z| < |delta| or orbit ends
+    int curEnd = (m <= uRefLen) ? uRefLen : uRebaseLen;
+    if (m >= curEnd || feMagLess(z, delta)) {
       delta = z;
-      m = 0;
+      m = uRebaseIdx;
     }
   }
 
@@ -912,6 +942,9 @@ uniform sampler2D uOrbitFastTex;  // RG32F, width 4096: Z_m = (re, im)
 uniform sampler2D uBlaABTex;      // RGBA32F, width 4096: (Ax, Ay, Bx, By)
 uniform sampler2D uBlaRadTex;     // R32F, width 4096: validity radius r
 uniform int uRefLen;
+uniform int uJuliaMode;           // 0 = Mandelbrot, 1 = Julia
+uniform int uRebaseIdx;
+uniform int uRebaseLen;
 uniform int uUseBLA;
 uniform int uBlaMaxLevel;
 uniform int uBlaOffsets[24];
@@ -993,14 +1026,15 @@ void main() {
     float(px) + 0.5 + uJitter.x - 0.5 * float(uScreenSize.x),
     float(py) + 0.5 + uJitter.y - 0.5 * float(uScreenSize.y)
   );
-  vec2 dc = uRefOffset + pixOff * uPixelStep;
+  vec2 pixDelta = uRefOffset + pixOff * uPixelStep;
+  vec2 dc = (uJuliaMode != 0) ? vec2(0.0) : pixDelta;
 
   vec2 delta;
   int m;
   int iter;
 
   if (status == 0) {
-    delta = vec2(0.0);
+    delta = (uJuliaMode != 0) ? pixDelta : vec2(0.0);
     m = 0;
     iter = 0;
     status = 1;
@@ -1022,7 +1056,7 @@ void main() {
     }
 
     bool skipped = false;
-    if (uUseBLA != 0 && m > 0 && uBlaMaxLevel > 0) {
+    if (uUseBLA != 0 && m > 0 && m < uRefLen && uBlaMaxLevel > 0) {
       int maxK = min(uBlaMaxLevel, ctzPos(m));
       float md = max(abs(delta.x), abs(delta.y));
       for (int k = maxK; k >= 1; k--) {
@@ -1044,8 +1078,12 @@ void main() {
         if (valid) {
           vec4 ab = fetchBLAAB(nodeIdx);
           vec2 ad = vec2(ab.x * delta.x - ab.y * delta.y, ab.x * delta.y + ab.y * delta.x);
-          vec2 bc = vec2(ab.z * dc.x - ab.w * dc.y, ab.z * dc.y + ab.w * dc.x);
-          delta = ad + bc;
+          if (uJuliaMode != 0) {
+            delta = ad;
+          } else {
+            vec2 bc = vec2(ab.z * dc.x - ab.w * dc.y, ab.z * dc.y + ab.w * dc.x);
+            delta = ad + bc;
+          }
           m += skipLen;
           iter += skipLen;
           skipped = true;
@@ -1078,7 +1116,8 @@ void main() {
     }
 
     // Underflow-safe Zhuoran rebasing down to 10^-30
-    bool doRebase = (m >= uRefLen);
+    int curEnd = (m <= uRefLen) ? uRefLen : uRebaseLen;
+    bool doRebase = (m >= curEnd);
     if (!doRebase) {
       float md = max(abs(delta.x), abs(delta.y));
       if (mz < md * 1.414214) {
@@ -1091,7 +1130,7 @@ void main() {
     }
     if (doRebase) {
       delta = z;
-      m = 0;
+      m = uRebaseIdx;
     }
   }
 

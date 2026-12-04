@@ -191,6 +191,10 @@ export class FractalRenderer {
 
     // Fast hardware float32 perturbation path state (auto-selected when exponents stay safe)
     this.perturbFastMode = false;
+    this.juliaMode = false;
+    this.juliaC = [0, 0];
+    this.atlasJuliaMode = false;
+    this.atlasJuliaKey = '';
 
     // Occlusion query for asynchronous zero-stall tier completion detection
     this.activeQuery = gl.createQuery();
@@ -264,6 +268,7 @@ export class FractalRenderer {
       'uStateA', 'uStateB', 'uResult',
       'uScreenSize', 'uTileSize', 'uTileMode', 'uTileOrigin',
       'uCenter', 'uPixelStep', 'uJitter',
+      'uJuliaMode', 'uJuliaC',
       'uMaxIter', 'uBatchIters',
     ]);
 
@@ -271,7 +276,8 @@ export class FractalRenderer {
     this.uPerturbFast = getUniforms(gl, this.progPerturbFast, [
       'uStateA', 'uStateB', 'uResult',
       'uOrbitFastTex', 'uBlaABTex', 'uBlaRadTex',
-      'uRefLen', 'uUseBLA', 'uBlaMaxLevel', 'uBlaOffsets', 'uBlaCounts',
+      'uRefLen', 'uJuliaMode', 'uRebaseIdx', 'uRebaseLen',
+      'uUseBLA', 'uBlaMaxLevel', 'uBlaOffsets', 'uBlaCounts',
       'uScreenSize', 'uTileSize', 'uTileMode', 'uTileOrigin',
       'uRefOffset', 'uPixelStep', 'uJitter',
       'uMaxIter', 'uBatchIters',
@@ -280,8 +286,9 @@ export class FractalRenderer {
     this.progPerturb = createProgram(gl, FULLSCREEN_VS, PERTURB_COMPUTE_FS);
     this.uPerturb = getUniforms(gl, this.progPerturb, [
       'uStateA', 'uStateB', 'uResult',
-      'uOrbitTex', 'uBlaTex', 'uRefLen', 'uUseBLA', 'uBlaMaxLevel',
-      'uBlaOffsets', 'uBlaCounts',
+      'uOrbitTex', 'uBlaTex',
+      'uRefLen', 'uJuliaMode', 'uRebaseIdx', 'uRebaseLen',
+      'uUseBLA', 'uBlaMaxLevel', 'uBlaOffsets', 'uBlaCounts',
       'uScreenSize', 'uTileSize', 'uTileMode', 'uTileOrigin',
       'uOffReM', 'uOffReE', 'uOffImM', 'uOffImE',
       'uPixelStepM', 'uPixelStepE', 'uJitter',
@@ -579,7 +586,7 @@ export class FractalRenderer {
     // significant orbit point falls below normal float32 range (-118).
     const sigFloor = pixelStepFE.e - 28;
     const orbit = data.orbit;
-    const count = data.refLen + 1;
+    const count = data.totalOrbitPoints || (data.refLen + 1);
     for (let i = 0; i < count; i++) {
       const ze = orbit[i * 4 + 2];
       if (ze > -500000 && ze >= sigFloor && (ze < -118 || ze > 12)) {
@@ -597,7 +604,7 @@ export class FractalRenderer {
   uploadOrbitAndBLA(data, pixelStepFE) {
     const gl = this.gl;
     this.orbitData = data;
-    const count = data.refLen + 1;
+    const count = data.totalOrbitPoints || (data.refLen + 1);
     const nodeCount = Math.max(1, data.blaNodeCount);
 
     this.perturbFastMode = this._canUseFastFloat32(data, pixelStepFE);
@@ -907,7 +914,19 @@ export class FractalRenderer {
   /**
    * Begin a new render for `viewport` in either 'progressive' (Bayer 60fps) or 'batch' (contiguous 256x256 tiles) mode!
    */
-  startRender({ viewport, mode, maxIter, aaSamples, useBLA, orbitData, sameRefOrbit = false, renderStyle = 'progressive' }) {
+  startRender({
+    viewport,
+    mode,
+    maxIter,
+    aaSamples,
+    useBLA,
+    orbitData,
+    sameRefOrbit = false,
+    renderStyle = 'progressive',
+    juliaMode = false,
+    juliaC = [0, 0],
+    juliaKey = '',
+  }) {
     const gl = this.gl;
     this.renderGen++;
     this.queryInFlight = false;
@@ -917,6 +936,8 @@ export class FractalRenderer {
     }
     this.mode = mode;
     this.renderStyle = renderStyle;
+    this.juliaMode = juliaMode;
+    this.juliaC = juliaC;
     this.maxIter = maxIter;
     this.aaTargetSamples = aaSamples || 1;
     this.useBLA = useBLA;
@@ -930,12 +951,13 @@ export class FractalRenderer {
       this.uploadOrbitAndBLA(orbitData, pixStepFE);
     }
 
+    const prefix = juliaMode ? 'Julia ' : '';
     this.stats.engineDetail =
       mode === 'direct'
-        ? 'Direct Float32 GPU'
+        ? `${prefix}Direct F32 GPU`
         : this.perturbFastMode
-          ? 'Perturb Fast F32'
-          : 'Perturb FloatExp2';
+          ? `${prefix}Perturb Fast F32`
+          : `${prefix}Perturb FloatExp2`;
 
     this.viewport = {
       centerRe: viewport.centerRe,
@@ -981,7 +1003,12 @@ export class FractalRenderer {
     let shiftY = 0;
     let keepState = false;
 
-    if (this.atlasViewport && this.buffers) {
+    if (
+      this.atlasViewport &&
+      this.buffers &&
+      this.atlasJuliaMode === juliaMode &&
+      (!juliaMode || this.atlasJuliaKey === juliaKey)
+    ) {
       const prevVp = this.atlasViewport;
       const ratioFE = feDiv(viewport.scaleFE, prevVp.scaleFE);
       const ratio = feToNumber(ratioFE);
@@ -1053,6 +1080,8 @@ export class FractalRenderer {
     }
 
     this.atlasViewport = this.viewport;
+    this.atlasJuliaMode = juliaMode;
+    this.atlasJuliaKey = juliaKey;
 
     this.isRendering = true;
     this.currentTier = 0;
@@ -1443,6 +1472,8 @@ export class FractalRenderer {
       gl.uniform2f(this.uDirect.uCenter, cx, cy);
       gl.uniform1f(this.uDirect.uPixelStep, feToNumber(pixStepFE));
       gl.uniform2f(this.uDirect.uJitter, jitter[0], jitter[1]);
+      gl.uniform1i(this.uDirect.uJuliaMode, this.juliaMode ? 1 : 0);
+      gl.uniform2f(this.uDirect.uJuliaC, this.juliaC[0], this.juliaC[1]);
       gl.uniform1i(this.uDirect.uMaxIter, this.maxIter);
     } else if (this.perturbFastMode) {
       const od = this.orbitData;
@@ -1462,6 +1493,9 @@ export class FractalRenderer {
       gl.uniform1i(u.uBlaRadTex, 5);
 
       gl.uniform1i(u.uRefLen, od.refLen);
+      gl.uniform1i(u.uJuliaMode, this.juliaMode ? 1 : 0);
+      gl.uniform1i(u.uRebaseIdx, od.rebaseIdx || 0);
+      gl.uniform1i(u.uRebaseLen, od.rebaseLen ?? od.refLen);
       gl.uniform1i(u.uUseBLA, this.useBLA && od.blaMaxLevel > 0 ? 1 : 0);
       gl.uniform1i(u.uBlaMaxLevel, od.blaMaxLevel);
       gl.uniform1iv(u.uBlaOffsets, od.blaOffsets);
@@ -1489,6 +1523,9 @@ export class FractalRenderer {
       gl.uniform1i(this.uPerturb.uBlaTex, 4);
 
       gl.uniform1i(this.uPerturb.uRefLen, od.refLen);
+      gl.uniform1i(this.uPerturb.uJuliaMode, this.juliaMode ? 1 : 0);
+      gl.uniform1i(this.uPerturb.uRebaseIdx, od.rebaseIdx || 0);
+      gl.uniform1i(this.uPerturb.uRebaseLen, od.rebaseLen ?? od.refLen);
       gl.uniform1i(this.uPerturb.uUseBLA, this.useBLA && od.blaMaxLevel > 0 ? 1 : 0);
       gl.uniform1i(this.uPerturb.uBlaMaxLevel, od.blaMaxLevel);
       gl.uniform1iv(this.uPerturb.uBlaOffsets, od.blaOffsets);

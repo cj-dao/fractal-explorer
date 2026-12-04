@@ -20,6 +20,7 @@ import {
   bfFromFloatExp,
   bfFromDecimal,
   bfToDecimal,
+  bfToFloatExp,
   bfRescale,
 } from './math/bigfixed.js';
 
@@ -63,10 +64,28 @@ class FractalExplorerApp {
     this.jobId = 0;
     this.workerBusy = false;
 
-    // Viewport camera state (arbitrary precision BigFixed + FloatExp scale)
-    this.viewport = this._makeViewport('-0.5', '0', 0.0);
+    // Dual-viewport state (Mandelbrot plane + Julia plane, arbitrary precision BigFixed + FloatExp)
+    this.juliaMode = false;
+    this.mandelViewport = this._makeViewport('-0.5', '0', 0.0);
+    this.juliaViewport = this._makeViewport('0', '0', 0.0);
 
-    // Navigation history
+    // Lightweight Mandelbrot PiP Navigator (lazy-initialized on first entry to Julia mode)
+    this.pipEl = document.getElementById('mandelbrot-pip');
+    this.pipHeaderEl = document.getElementById('pip-header');
+    this.pipCanvasWrap = document.getElementById('pip-canvas-wrap');
+    this.pipCanvas = document.getElementById('pip-canvas');
+    this.pipZoomEl = document.getElementById('pip-zoom');
+    this.pipCoordEl = document.getElementById('pip-coord-readout');
+    this.pipRenderer = null;
+    this.pipWorker = null;
+    this.pipJobId = 0;
+    this.pipWorkerBusy = false;
+    this.pipGestureActive = false;
+    this.pipWheelDebounce = null;
+    this.pipMorphThrottle = 0;
+    this.pipExpanded = false;
+
+    // Navigation history (active main viewport)
     this.history = [];
     this.historyIndex = -1;
 
@@ -104,6 +123,7 @@ class FractalExplorerApp {
 
     this._initUI();
     this._initInputHandlers();
+    this._initPipHandlers();
     this._handleResize();
 
     // Restore from URL hash if present, else start at Overview
@@ -114,6 +134,18 @@ class FractalExplorerApp {
 
     this._lastFrameTime = performance.now();
     requestAnimationFrame((t) => this._loop(t));
+  }
+
+  get viewport() {
+    return this.juliaMode ? this.juliaViewport : this.mandelViewport;
+  }
+
+  set viewport(vp) {
+    if (this.juliaMode) {
+      this.juliaViewport = vp;
+    } else {
+      this.mandelViewport = vp;
+    }
   }
 
   _makeViewport(reStr, imStr, zoomLog10) {
@@ -165,6 +197,12 @@ class FractalExplorerApp {
   // UI Setup & Bindings
   // ==========================================================================
   _initUI() {
+    // Fractal Mode Switcher (Mandelbrot | Julia) in HUD & Dock
+    this.modeSwitchBtns = document.querySelectorAll('#ctrl-fractal-mode button');
+    this.modeSwitchBtns.forEach((btn) => {
+      btn.addEventListener('click', () => this.setFractalMode(btn.dataset.mode === 'julia'));
+    });
+
     // Tabs
     const tabBtns = document.querySelectorAll('.tab-btn');
     const tabPanels = document.querySelectorAll('.tab-panel');
@@ -197,6 +235,7 @@ class FractalExplorerApp {
         this.renderer.updateGradientTexture(state.lut);
         this.renderer.setShaderParams({});
         this.renderer.display();
+        this._syncPipShaders(state.lut);
       }
     );
     this.renderer.updateGradientTexture(this.gradEditor.getState().lut);
@@ -216,9 +255,11 @@ class FractalExplorerApp {
         this.activePresetId = preset.id;
         this._highlightPreset(preset.id);
         this.gradEditor.setStops(preset.stops, preset.interpolation || 'smooth');
-        this.renderer.updateGradientTexture(this.gradEditor.getState().lut);
+        const lut = this.gradEditor.getState().lut;
+        this.renderer.updateGradientTexture(lut);
         this.renderer.setShaderParams({});
         this.renderer.display();
+        this._syncPipShaders(lut);
       });
       presetsGrid.appendChild(card);
       this.presetCards.set(preset.id, card);
@@ -232,6 +273,7 @@ class FractalExplorerApp {
       gradScaleVal.textContent = `${val.toFixed(2)}×`;
       this.renderer.setShaderParams({ gradScale: val });
       this.renderer.display();
+      this._syncPipShaders();
     });
 
     this.gradOffsetEl = document.getElementById('ctrl-grad-offset');
@@ -241,6 +283,7 @@ class FractalExplorerApp {
       this.gradOffsetVal.textContent = val.toFixed(2);
       this.renderer.setShaderParams({ gradOffset: val });
       this.renderer.display();
+      this._syncPipShaders();
     });
 
     this.btnCycleGrad = document.getElementById('btn-cycle-grad');
@@ -252,11 +295,13 @@ class FractalExplorerApp {
     this._bindSegmented('ctrl-color-curve', (val) => {
       this.renderer.setShaderParams({ colorCurve: parseInt(val, 10) });
       this.renderer.display();
+      this._syncPipShaders();
     });
 
     this._bindSegmented('ctrl-wrap-mode', (val) => {
       this.renderer.setShaderParams({ wrapMode: parseInt(val, 10) });
       this.renderer.display();
+      this._syncPipShaders();
     });
 
     const reliefEl = document.getElementById('ctrl-relief');
@@ -290,6 +335,7 @@ class FractalExplorerApp {
     interiorEl.addEventListener('input', () => {
       this.renderer.setShaderParams({ interiorColor: hexToRgb01(interiorEl.value) });
       this.renderer.display();
+      this._syncPipShaders();
     });
 
     // Render controls
@@ -406,7 +452,18 @@ class FractalExplorerApp {
     });
 
     // Dock buttons
-    document.getElementById('btn-home').addEventListener('click', () => this.jumpToBookmark(BOOKMARKS[0]));
+    document.getElementById('btn-home').addEventListener('click', () => {
+      if (this.juliaMode) {
+        this.renderer.captureVisualCache(this.juliaViewport);
+        this.juliaViewport = this._makeViewport('0', '0', 0.0);
+        this._pushHistory();
+        this._syncCoordInputs();
+        this.requestRender({ immediate: true });
+        this.showToast('Reset Julia viewport');
+      } else {
+        this.jumpToBookmark(BOOKMARKS[0]);
+      }
+    });
     this.btnBack = document.getElementById('btn-back');
     this.btnForward = document.getElementById('btn-forward');
     this.btnBack.addEventListener('click', () => this.goHistory(-1));
@@ -425,6 +482,9 @@ class FractalExplorerApp {
       this.btnBoxZoom.classList.toggle('active', this.settings.boxZoomMode);
       this.canvas.classList.toggle('box-zooming', this.settings.boxZoomMode);
     });
+
+    this.btnToggleJulia = document.getElementById('btn-toggle-julia');
+    this.btnToggleJulia.addEventListener('click', () => this.setFractalMode(!this.juliaMode));
 
     document.getElementById('btn-export-png').addEventListener('click', () => this.exportPNG());
     document.getElementById('btn-share-url').addEventListener('click', () => this.copyShareURL());
@@ -686,8 +746,10 @@ class FractalExplorerApp {
         document.getElementById('btn-hide-ui').click();
       } else if (e.key === 'i' || e.key === 'I') {
         this.drawerEl.classList.toggle('collapsed');
+      } else if (e.key === 'j' || e.key === 'J') {
+        this.setFractalMode(!this.juliaMode);
       } else if (e.key === 'r' || e.key === 'R') {
-        this.jumpToBookmark(BOOKMARKS[0]);
+        document.getElementById('btn-home').click();
       } else if (e.key === '[') {
         this.goHistory(-1);
       } else if (e.key === ']') {
@@ -832,6 +894,25 @@ class FractalExplorerApp {
   }
 
   jumpToBookmark(bm) {
+    if (this.juliaMode) {
+      if (this.pipRenderer) this.pipRenderer.captureVisualCache(this.mandelViewport);
+      this.mandelViewport = this._makeViewport(bm.re, bm.im, bm.zoomLog10);
+      this.renderer.captureVisualCache(this.juliaViewport);
+      this.juliaViewport = this._makeViewport('0', '0', 0.0);
+      if (bm.maxIter) {
+        this.settings.maxIter = bm.maxIter;
+        this.maxIterNum.value = bm.maxIter;
+        this.maxIterSlider.value = Math.log10(bm.maxIter).toFixed(3);
+      }
+      this._pushHistory();
+      this._syncCoordInputs();
+      this._updatePipHUD();
+      this._requestPipRender();
+      this.requestRender({ immediate: true });
+      this.showToast(`Julia set at c = ${bm.name}`);
+      return;
+    }
+
     this.renderer.captureVisualCache(this.viewport);
     this.viewport = this._makeViewport(bm.re, bm.im, bm.zoomLog10);
     if (bm.maxIter) {
@@ -850,7 +931,8 @@ class FractalExplorerApp {
     const url = this.canvas.toDataURL('image/png');
     const a = document.createElement('a');
     const zLog = Math.max(0, this._getZoomLog10()).toFixed(1);
-    a.download = `mandelbrot-1e${zLog}.png`;
+    const prefix = this.juliaMode ? 'julia' : 'mandelbrot';
+    a.download = `${prefix}-1e${zLog}.png`;
     a.href = url;
     a.click();
     this.showToast('Saved PNG snapshot');
@@ -859,12 +941,21 @@ class FractalExplorerApp {
   copyShareURL() {
     const zLog = this._getZoomLog10();
     const digits = Math.max(12, Math.ceil(Math.max(0, zLog)) + 8);
-    const params = new URLSearchParams({
+    const obj = {
       re: bfToDecimal(this.viewport.centerRe, this.viewport.precision, digits),
       im: bfToDecimal(this.viewport.centerIm, this.viewport.precision, digits),
       z: zLog.toFixed(3),
       iter: String(this.settings.maxIter),
-    });
+    };
+    if (this.juliaMode) {
+      const czLog = this._getZoomLog10(this.mandelViewport);
+      const cDigits = Math.max(12, Math.ceil(Math.max(0, czLog)) + 8);
+      obj.mode = 'julia';
+      obj.cre = bfToDecimal(this.mandelViewport.centerRe, this.mandelViewport.precision, cDigits);
+      obj.cim = bfToDecimal(this.mandelViewport.centerIm, this.mandelViewport.precision, cDigits);
+      obj.cz = czLog.toFixed(3);
+    }
+    const params = new URLSearchParams(obj);
     const url = `${window.location.origin}${window.location.pathname}#${params.toString()}`;
     window.history.replaceState(null, '', `#${params.toString()}`);
     navigator.clipboard?.writeText(url).then(
@@ -882,13 +973,20 @@ class FractalExplorerApp {
       const im = p.get('im');
       const z = parseFloat(p.get('z'));
       if (!re || !im || !Number.isFinite(z)) return false;
-      this.viewport = this._makeViewport(re, im, z);
       const iter = parseInt(p.get('iter'), 10);
       if (iter >= 50 && iter <= MAX_ITER_LIMIT) {
         this.settings.maxIter = iter;
         this.maxIterNum.value = iter;
         this.maxIterSlider.value = Math.log10(iter).toFixed(3);
       }
+      if (p.get('mode') === 'julia' && p.get('cre') && p.get('cim')) {
+        const cz = parseFloat(p.get('cz')) || 0;
+        this.mandelViewport = this._makeViewport(p.get('cre'), p.get('cim'), cz);
+        this.juliaViewport = this._makeViewport(re, im, z);
+        this.setFractalMode(true, { keepJuliaViewport: true });
+        return true;
+      }
+      this.mandelViewport = this._makeViewport(re, im, z);
       this._pushHistory();
       this.requestRender({ immediate: true });
       return true;
@@ -906,6 +1004,387 @@ class FractalExplorerApp {
   }
 
   // ==========================================================================
+  // Julia Set Mode & Lightweight Interactive Mandelbrot PiP Navigator
+  // ==========================================================================
+  setFractalMode(enableJulia, { keepJuliaViewport = false } = {}) {
+    if (this.juliaMode === enableJulia && !keepJuliaViewport) return;
+    this.juliaMode = enableJulia;
+
+    this.modeSwitchBtns.forEach((b) =>
+      b.classList.toggle('active', (b.dataset.mode === 'julia') === enableJulia)
+    );
+    this.btnToggleJulia.classList.toggle('active', enableJulia);
+
+    this.renderer.pauseRender();
+    this._cancelWorker();
+    this.renderer.cacheViewport = null; // Avoid blending Mandelbrot cache onto Julia canvas or vice versa
+
+    if (enableJulia) {
+      this.pipEl.classList.remove('hidden');
+      this._ensurePipInitialized();
+      this._resizePip();
+      this._syncPipShaders(this.gradEditor.getState().lut);
+      if (!keepJuliaViewport && !this._hasEnteredJuliaOnce) {
+        this.juliaViewport = this._makeViewport('0', '0', 0.0);
+        this._hasEnteredJuliaOnce = true;
+      }
+      this._updatePipHUD();
+      this._requestPipRender();
+      this.showToast('Julia Set mode — drag Mandelbrot window to morph c');
+    } else {
+      this.pipEl.classList.add('hidden');
+      this._cancelPipWorker();
+      if (this.pipRenderer) this.pipRenderer.pauseRender();
+      this.showToast('Returned to Mandelbrot view');
+    }
+
+    this.history = [];
+    this.historyIndex = -1;
+    this._pushHistory();
+    this._syncCoordInputs();
+    this.requestRender({ immediate: true });
+  }
+
+  _ensurePipInitialized() {
+    if (this.pipRenderer) return;
+    this.pipRenderer = new FractalRenderer(this.pipCanvas);
+    this.pipWorker = new Worker(new URL('./worker/orbitWorker.js', import.meta.url), {
+      type: 'module',
+    });
+    this.pipWorker.onmessage = (e) => this._onPipWorkerMessage(e.data);
+  }
+
+  _resizePip() {
+    if (!this.pipRenderer || this.pipEl.classList.contains('hidden')) return;
+    const rect = this.pipCanvasWrap.getBoundingClientRect();
+    const w = Math.max(120, Math.round(rect.width || (this.pipExpanded ? 368 : 262)));
+    const h = Math.max(90, Math.round(rect.height || (this.pipExpanded ? 258 : 184)));
+    // Always run PiP at compact 1.0x CSS pixels (no DPR/SSAA overhead!)
+    this.pipRenderer.resize(w, h, 1.0);
+    // Keep canvas backing buffer compact too so PiP display pass is nearly free
+    this.pipCanvas.width = w;
+    this.pipCanvas.height = h;
+  }
+
+  _syncPipShaders(lut = null) {
+    if (!this.pipRenderer) return;
+    if (lut) this.pipRenderer.updateGradientTexture(lut);
+    const p = this.renderer.shaderParams;
+    this.pipRenderer.setShaderParams({
+      gradScale: p.gradScale,
+      gradOffset: p.gradOffset,
+      colorCurve: p.colorCurve,
+      wrapMode: p.wrapMode,
+      relief: 0.0, // Skip 3D relief in PiP to minimize overhead
+      interiorColor: p.interiorColor,
+    });
+    if (this.juliaMode && !this.pipGestureActive) {
+      this.pipRenderer.display();
+    }
+  }
+
+  _updatePipHUD() {
+    if (!this.juliaMode) return;
+    const zFE = this._getZoomFE(this.mandelViewport);
+    this.pipZoomEl.textContent = formatZoom(zFE);
+    const zLog = feLog10(zFE);
+    const digits = Math.min(18, Math.max(5, Math.ceil(Math.max(0, zLog)) + 4));
+    const reStr = bfToDecimal(this.mandelViewport.centerRe, this.mandelViewport.precision, digits);
+    const imStr = bfToDecimal(this.mandelViewport.centerIm, this.mandelViewport.precision, digits);
+    const sign = imStr.startsWith('-') ? ' - ' : ' + ';
+    const imAbs = imStr.startsWith('-') ? imStr.slice(1) : imStr;
+    this.pipCoordEl.textContent = `c = ${reStr}${sign}${imAbs}i`;
+  }
+
+  _cancelPipWorker() {
+    this.pipJobId++;
+    if (this.pipWorkerBusy && this.pipWorker) {
+      this.pipWorker.postMessage({ type: 'cancel', jobId: this.pipJobId });
+      this.pipWorkerBusy = false;
+    }
+  }
+
+  _requestPipRender() {
+    if (!this.juliaMode || !this.pipRenderer) return;
+    this._cancelPipWorker();
+    this._ensureViewportPrecision(this.mandelViewport);
+
+    const zLog = this._getZoomLog10(this.mandelViewport);
+    const zoomNum = feToNumber(this._getZoomFE(this.mandelViewport));
+    // Keep PiP iteration budget crisp yet lightweight
+    const pipMaxIter = Math.min(this.settings.maxIter, Math.max(400, this._computeAutoMaxIter(zLog)));
+    const needsPerturb = zoomNum >= PERTURB_ZOOM_THRESHOLD;
+
+    if (!needsPerturb) {
+      this.pipRenderer.startRender({
+        viewport: this.mandelViewport,
+        mode: 'direct',
+        maxIter: pipMaxIter,
+        aaSamples: 1,
+        renderStyle: 'progressive',
+        useBLA: false,
+        juliaMode: false,
+      });
+      return;
+    }
+
+    this.pipWorkerBusy = true;
+    const myJob = ++this.pipJobId;
+    const aspect = this.pipCanvas.width / Math.max(1, this.pipCanvas.height);
+    const boxRadiusFE = feScale(this.mandelViewport.scaleFE, 0.5 * Math.hypot(aspect, 1.0));
+
+    this.pipRenderer.pauseRender();
+    this.pipRenderer.drawCachedPreview(this.mandelViewport);
+
+    this.pipWorker.postMessage({
+      type: 'compute',
+      jobId: myJob,
+      centerRe: this.mandelViewport.centerRe,
+      centerIm: this.mandelViewport.centerIm,
+      precision: this.mandelViewport.precision,
+      maxIter: pipMaxIter,
+      maxRefLen: Math.min(250000, this.pipRenderer.maxRefLen),
+      boxRadiusFE,
+      useNewton: this.settings.useNewton,
+      useBLA: this.settings.useBLA,
+    });
+  }
+
+  _onPipWorkerMessage(msg) {
+    if (msg.jobId !== this.pipJobId || !this.juliaMode) return;
+    if (msg.type === 'result') {
+      this.pipWorkerBusy = false;
+      const zLog = this._getZoomLog10(this.mandelViewport);
+      const pipMaxIter = Math.min(this.settings.maxIter, Math.max(400, this._computeAutoMaxIter(zLog)));
+      this.pipRenderer.startRender({
+        viewport: this.mandelViewport,
+        mode: 'perturbation',
+        maxIter: pipMaxIter,
+        aaSamples: 1,
+        renderStyle: 'progressive',
+        useBLA: this.settings.useBLA,
+        orbitData: msg,
+        juliaMode: false,
+      });
+    }
+  }
+
+  _requestLiveJuliaMorph() {
+    if (!this.juliaMode) return;
+    const now = performance.now();
+    const mZoom = feToNumber(this._getZoomFE(this.mandelViewport));
+    const jZoom = feToNumber(this._getZoomFE(this.juliaViewport));
+    const isDirect = !this.settings.forcePerturb && mZoom < PERTURB_ZOOM_THRESHOLD && jZoom < PERTURB_ZOOM_THRESHOLD;
+
+    if (isDirect) {
+      // Smooth real-time morphing at ~30-60fps during PiP drag!
+      if (now - this.pipMorphThrottle < 24) return;
+      this.pipMorphThrottle = now;
+      this.requestRender({ liveMorph: true });
+    } else {
+      // Deep arbitrary-precision Julia: throttle perturbation morphs cleanly during drag
+      if (now - this.pipMorphThrottle < 220) return;
+      this.pipMorphThrottle = now;
+      this.requestRender({ liveMorph: true });
+    }
+  }
+
+  _initPipHandlers() {
+    // PiP header buttons
+    document.getElementById('btn-pip-close').addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setFractalMode(false);
+    });
+
+    document.getElementById('btn-pip-home').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.juliaMode) return;
+      if (this.pipRenderer) this.pipRenderer.captureVisualCache(this.mandelViewport);
+      this.mandelViewport = this._makeViewport('-0.5', '0', 0.0);
+      this._updatePipHUD();
+      this._requestPipRender();
+      this.requestRender({ immediate: true });
+    });
+
+    document.getElementById('btn-pip-size').addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.pipExpanded = !this.pipExpanded;
+      this.pipEl.classList.toggle('expanded', this.pipExpanded);
+      // Wait for CSS transition frame or resize immediately with target dimensions
+      setTimeout(() => {
+        this._resizePip();
+        this._requestPipRender();
+      }, 200);
+    });
+
+    // Draggable PiP window via header bar
+    let winDragging = false;
+    let winOffX = 0;
+    let winOffY = 0;
+    this.pipHeaderEl.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      winDragging = true;
+      const rect = this.pipEl.getBoundingClientRect();
+      winOffX = e.clientX - rect.left;
+      winOffY = e.clientY - rect.top;
+      this.pipHeaderEl.setPointerCapture(e.pointerId);
+    });
+    this.pipHeaderEl.addEventListener('pointermove', (e) => {
+      if (!winDragging) return;
+      const w = this.pipEl.offsetWidth;
+      const h = this.pipEl.offsetHeight;
+      const x = Math.max(8, Math.min(window.innerWidth - w - 8, e.clientX - winOffX));
+      const y = Math.max(8, Math.min(window.innerHeight - h - 8, e.clientY - winOffY));
+      this.pipEl.style.left = `${x}px`;
+      this.pipEl.style.top = `${y}px`;
+      this.pipEl.style.bottom = 'auto';
+    });
+    this.pipHeaderEl.addEventListener('pointerup', () => {
+      winDragging = false;
+    });
+
+    // Interactive navigation inside Mandelbrot PiP canvas (Pan + Wheel Zoom + DblClick)
+    let pipDragging = false;
+    let pipStartX = 0;
+    let pipStartY = 0;
+    let pipStartVp = null;
+
+    const applyPipPan = (vp, cssDx, cssDy, snap = false) => {
+      const rect = this.pipCanvas.getBoundingClientRect();
+      let dxComp = (cssDx / rect.width) * this.pipRenderer.screenW;
+      let dyComp = (cssDy / rect.height) * this.pipRenderer.screenH;
+      if (snap) {
+        dxComp = Math.round(dxComp);
+        dyComp = Math.round(dyComp);
+      }
+      const pixStepFE = feNormalize(vp.scaleFE.m / this.pipRenderer.screenH, vp.scaleFE.e);
+      vp.centerRe += bfFromFloatExp(feScale(pixStepFE, -dxComp), vp.precision);
+      vp.centerIm += bfFromFloatExp(feScale(pixStepFE, dyComp), vp.precision);
+    };
+
+    const applyPipZoom = (vp, clientX, clientY, factor) => {
+      const rect = this.pipCanvas.getBoundingClientRect();
+      const aspect = rect.width / rect.height;
+      const normX = (clientX - rect.left) / rect.width - 0.5;
+      const normY = 0.5 - (clientY - rect.top) / rect.height;
+      const newScaleFE = feScale(vp.scaleFE, factor);
+      if (feLog10(newScaleFE) > 1.2) return;
+      const shiftFactor = 1.0 - factor;
+      const dReFE = feScale(vp.scaleFE, normX * aspect * shiftFactor);
+      const dImFE = feScale(vp.scaleFE, normY * shiftFactor);
+      vp.scaleFE = newScaleFE;
+      this._ensureViewportPrecision(vp);
+      vp.centerRe += bfFromFloatExp(dReFE, vp.precision);
+      vp.centerIm += bfFromFloatExp(dImFE, vp.precision);
+    };
+
+    this.pipCanvas.addEventListener('pointerdown', (e) => {
+      if (e.button === 2 || !this.pipRenderer) return;
+      this.pipCanvas.setPointerCapture(e.pointerId);
+      pipDragging = true;
+      this.pipGestureActive = true;
+      pipStartX = e.clientX;
+      pipStartY = e.clientY;
+      pipStartVp = this._cloneViewport(this.mandelViewport);
+      this.pipCanvas.classList.add('dragging');
+      this.pipRenderer.captureVisualCache(this.mandelViewport);
+      this._cancelPipWorker();
+      this.pipRenderer.pauseRender();
+    });
+
+    this.pipCanvas.addEventListener('pointermove', (e) => {
+      if (!pipDragging || !this.pipRenderer) return;
+      const dx = e.clientX - pipStartX;
+      const dy = e.clientY - pipStartY;
+      const vp = this._cloneViewport(pipStartVp);
+      applyPipPan(vp, dx, dy, false);
+      this.mandelViewport = vp;
+      this.pipRenderer.drawCachedPreview(this.mandelViewport);
+      this._updatePipHUD();
+      this._requestLiveJuliaMorph();
+    });
+
+    const endPipDrag = (e) => {
+      if (!pipDragging) return;
+      pipDragging = false;
+      this.pipGestureActive = false;
+      this.pipCanvas.classList.remove('dragging');
+      const dx = e.clientX - pipStartX;
+      const dy = e.clientY - pipStartY;
+      const vp = this._cloneViewport(pipStartVp);
+      if (Math.hypot(dx, dy) > 1.5) {
+        applyPipPan(vp, dx, dy, true);
+        this.mandelViewport = vp;
+      }
+      this._updatePipHUD();
+      this._requestPipRender();
+      // Finalize full-quality Julia render at the exact settled parameter c
+      this.requestRender({ immediate: true });
+    };
+    this.pipCanvas.addEventListener('pointerup', endPipDrag);
+    this.pipCanvas.addEventListener('pointercancel', endPipDrag);
+
+    this.pipCanvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!this.pipRenderer) return;
+        if (!this.pipGestureActive) {
+          this.pipRenderer.captureVisualCache(this.mandelViewport);
+          this.pipGestureActive = true;
+          this._cancelPipWorker();
+          this.pipRenderer.pauseRender();
+        }
+        const delta = Math.max(-180, Math.min(180, e.deltaY));
+        const factor = Math.pow(1.0022, delta);
+        applyPipZoom(this.mandelViewport, e.clientX, e.clientY, factor);
+        this.pipRenderer.drawCachedPreview(this.mandelViewport);
+        this._updatePipHUD();
+        this._requestLiveJuliaMorph();
+
+        clearTimeout(this.pipWheelDebounce);
+        this.pipWheelDebounce = setTimeout(() => {
+          this.pipGestureActive = false;
+          this._requestPipRender();
+          this.requestRender({ immediate: true });
+        }, 120);
+      },
+      { passive: false }
+    );
+
+    this.pipCanvas.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      if (!this.pipRenderer) return;
+      this.pipRenderer.captureVisualCache(this.mandelViewport);
+      applyPipZoom(this.mandelViewport, e.clientX, e.clientY, e.altKey ? 4.0 : 0.25);
+      this.pipRenderer.drawCachedPreview(this.mandelViewport);
+      this._updatePipHUD();
+      this._requestPipRender();
+      this.requestRender({ immediate: true });
+    });
+
+    this.pipCanvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (!this.pipRenderer) return;
+      this.pipRenderer.captureVisualCache(this.mandelViewport);
+      applyPipZoom(this.mandelViewport, e.clientX, e.clientY, 2.5);
+      this.pipRenderer.drawCachedPreview(this.mandelViewport);
+      this._updatePipHUD();
+      this._requestPipRender();
+      this.requestRender({ immediate: true });
+    });
+  }
+
+  _getJuliaParamInfo() {
+    this._ensureViewportPrecision(this.mandelViewport);
+    const cReF = feToNumber(bfToFloatExp(this.mandelViewport.centerRe, this.mandelViewport.precision));
+    const cImF = feToNumber(bfToFloatExp(this.mandelViewport.centerIm, this.mandelViewport.precision));
+    const key = `${this.mandelViewport.centerRe.toString(16)}:${this.mandelViewport.centerIm.toString(16)}:${this.mandelViewport.precision}`;
+    return { cVec: [cReF, cImF], key };
+  }
+
+  // ==========================================================================
   // Pipeline Orchestration (Direct GPU vs Arbitrary-Precision CPU+GPU Perturbation)
   // ==========================================================================
   _cancelWorker() {
@@ -916,13 +1395,21 @@ class FractalExplorerApp {
     }
   }
 
-  requestRender({ sameViewport = false } = {}) {
+  requestRender({ sameViewport = false, liveMorph = false } = {}) {
     this._cancelWorker();
     this._ensureViewportPrecision(this.viewport);
 
-    const zoomFE = this._getZoomFE();
-    const zoomNum = feToNumber(zoomFE);
-    const needsPerturb = this.settings.forcePerturb || zoomNum >= PERTURB_ZOOM_THRESHOLD;
+    const activeZoomNum = feToNumber(this._getZoomFE(this.viewport));
+    const mandelZoomNum = feToNumber(this._getZoomFE(this.mandelViewport));
+    const needsPerturb =
+      this.settings.forcePerturb ||
+      activeZoomNum >= PERTURB_ZOOM_THRESHOLD ||
+      (this.juliaMode && mandelZoomNum >= PERTURB_ZOOM_THRESHOLD);
+
+    const effectiveIter = liveMorph ? Math.min(this.settings.maxIter, 600) : this.settings.maxIter;
+    const effectiveAA = liveMorph ? 1 : this.settings.aaSamples;
+    const effectiveStyle = liveMorph ? 'progressive' : this.settings.renderStyle;
+    const juliaInfo = this.juliaMode ? this._getJuliaParamInfo() : { cVec: [0, 0], key: '' };
 
     if (!needsPerturb) {
       this.lastRenderMode = 'direct';
@@ -930,43 +1417,71 @@ class FractalExplorerApp {
       this.renderer.startRender({
         viewport: this.viewport,
         mode: 'direct',
-        maxIter: this.settings.maxIter,
-        aaSamples: this.settings.aaSamples,
-        renderStyle: this.settings.renderStyle,
+        maxIter: effectiveIter,
+        aaSamples: effectiveAA,
+        renderStyle: effectiveStyle,
         useBLA: false,
         sameRefOrbit: sameViewport,
+        juliaMode: this.juliaMode,
+        juliaC: juliaInfo.cVec,
+        juliaKey: juliaInfo.key,
       });
       this._updateHUD();
       this._updateTelemetry();
       return;
     }
 
-    // Perturbation Mode: dispatch arbitrary-precision reference orbit + Newton-Raphson + BLA to CPU worker!
+    // Perturbation Mode: dispatch arbitrary-precision reference orbit + BLA to CPU worker!
     this.lastRenderMode = 'perturbation';
     this.workerBusy = true;
     const myJobId = ++this.jobId;
+    this._pendingLiveMorph = liveMorph;
+    this._pendingJuliaKey = juliaInfo.key;
 
-    // Viewport half-diagonal radius in complex plane (FloatExp)
     const aspect = this.canvas.width / this.canvas.height;
     const halfDiagFactor = 0.5 * Math.hypot(aspect, 1.0);
     const boxRadiusFE = feScale(this.viewport.scaleFE, halfDiagFactor);
 
     this.renderer.pauseRender();
-    this.renderer.drawCachedPreview(this.viewport);
+    if (!liveMorph) {
+      this.renderer.drawCachedPreview(this.viewport);
+    }
     this._updateHUD('CPU Orbit…');
 
-    this.worker.postMessage({
-      type: 'compute',
-      jobId: myJobId,
-      centerRe: this.viewport.centerRe,
-      centerIm: this.viewport.centerIm,
-      precision: this.viewport.precision,
-      maxIter: this.settings.maxIter,
-      maxRefLen: this.renderer.maxRefLen,
-      boxRadiusFE,
-      useNewton: this.settings.useNewton,
-      useBLA: this.settings.useBLA,
-    });
+    if (this.juliaMode) {
+      this._ensureViewportPrecision(this.mandelViewport);
+      this.worker.postMessage({
+        type: 'compute',
+        jobId: myJobId,
+        juliaMode: true,
+        centerRe: this.mandelViewport.centerRe,
+        centerIm: this.mandelViewport.centerIm,
+        precision: this.mandelViewport.precision,
+        juliaCenterRe: this.juliaViewport.centerRe,
+        juliaCenterIm: this.juliaViewport.centerIm,
+        juliaPrecision: this.juliaViewport.precision,
+        useOriginRef: activeZoomNum < PERTURB_ZOOM_THRESHOLD,
+        maxIter: effectiveIter,
+        maxRefLen: this.renderer.maxRefLen,
+        boxRadiusFE,
+        useNewton: false,
+        useBLA: this.settings.useBLA,
+      });
+    } else {
+      this.worker.postMessage({
+        type: 'compute',
+        jobId: myJobId,
+        juliaMode: false,
+        centerRe: this.viewport.centerRe,
+        centerIm: this.viewport.centerIm,
+        precision: this.viewport.precision,
+        maxIter: effectiveIter,
+        maxRefLen: this.renderer.maxRefLen,
+        boxRadiusFE,
+        useNewton: this.settings.useNewton,
+        useBLA: this.settings.useBLA,
+      });
+    }
   }
 
   _onWorkerMessage(msg) {
@@ -982,16 +1497,19 @@ class FractalExplorerApp {
     if (msg.type === 'result') {
       this.workerBusy = false;
       this.lastOrbitInfo = msg;
+      const liveMorph = Boolean(this._pendingLiveMorph);
 
       this.renderer.startRender({
         viewport: this.viewport,
         mode: 'perturbation',
-        maxIter: this.settings.maxIter,
-        aaSamples: this.settings.aaSamples,
-        renderStyle: this.settings.renderStyle,
+        maxIter: liveMorph ? Math.min(this.settings.maxIter, 600) : this.settings.maxIter,
+        aaSamples: liveMorph ? 1 : this.settings.aaSamples,
+        renderStyle: liveMorph ? 'progressive' : this.settings.renderStyle,
         useBLA: this.settings.useBLA,
         orbitData: msg,
         sameRefOrbit: false,
+        juliaMode: this.juliaMode,
+        juliaKey: this._pendingJuliaKey || '',
       });
 
       this._updateHUD();
@@ -1000,7 +1518,7 @@ class FractalExplorerApp {
   }
 
   // ==========================================================================
-  // Animation Loop (Progressive GPU Stepping + Live Palette Cycling)
+  // Animation Loop (Progressive GPU Stepping + PiP Stepping + Live Palette Cycling)
   // ==========================================================================
   _loop(now) {
     const dt = Math.min(0.05, (now - this._lastFrameTime) / 1000);
@@ -1014,6 +1532,9 @@ class FractalExplorerApp {
       this.gradOffsetEl.value = next.toFixed(3);
       this.gradOffsetVal.textContent = next.toFixed(2);
       needDisplay = true;
+      if (this.pipRenderer && this.juliaMode) {
+        this.pipRenderer.shaderParams.gradOffset = next;
+      }
     }
 
     if (this.renderer.isRendering && !this.isGestureActive) {
@@ -1024,6 +1545,15 @@ class FractalExplorerApp {
       }
     } else if (needDisplay && !this.isGestureActive) {
       this.renderer.display();
+    }
+
+    // Step lightweight Mandelbrot PiP renderer with a small 3ms budget so it stays snappy without slowing main Julia
+    if (this.juliaMode && this.pipRenderer && !this.pipGestureActive) {
+      if (this.pipRenderer.isRendering) {
+        this.pipRenderer.stepFrame(3);
+      } else if (needDisplay) {
+        this.pipRenderer.display();
+      }
     }
 
     requestAnimationFrame((t) => this._loop(t));
